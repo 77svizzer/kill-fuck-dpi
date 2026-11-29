@@ -4,27 +4,29 @@
 
 namespace kfdpi {
 
-// Валидный минимальный TLS 1.3 ClientHello с SNI "www.google.com" (RFC 8446 / RFC 6066)
+// Валидный TLS 1.3 ClientHello с безобидным SNI "www.google.com" (RFC 8446 / RFC 6066).
+// Длины: тело ClientHello 137 байт (0x89), запись 141 байт (0x8d), расширения 92 байта (0x5c).
+// ТСПУ разбирает именно этот фейк, а сервер его отбрасывает за счёт BadSeq / TTL.
 static const uint8_t FAKE_TLS_CLIENT_HELLO[] = {
-    0x16, 0x03, 0x01, 0x00, 0xba, // Record Header: Handshake, TLS 1.0 (compat), length 186
-    0x01, 0x00, 0x00, 0xb6,       // Handshake Header: ClientHello, length 182
-    0x03, 0x03,                   // Client Version: TLS 1.2 (0x0303)
+    0x16, 0x03, 0x01, 0x00, 0x8d,     // Record Header: Handshake, TLS 1.0 (compat), length 141
+    0x01, 0x00, 0x00, 0x89,           // Handshake Header: ClientHello, length 137
+    0x03, 0x03,                       // Client Version: TLS 1.2 (0x0303)
     // Random (32 bytes):
     0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0,
     0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
     0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
     0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-    0x00,                         // Session ID length: 0
-    0x00, 0x04,                   // Cipher Suites length: 4
-    0x13, 0x01,                   // TLS_AES_128_GCM_SHA256
-    0x13, 0x02,                   // TLS_AES_256_GCM_SHA384
-    0x01, 0x00,                   // Compression Methods length: 1, 0x00 (null)
-    0x00, 0x89,                   // Extensions length: 137
+    0x00,                             // Session ID length: 0
+    0x00, 0x04,                       // Cipher Suites length: 4
+    0x13, 0x01,                       // TLS_AES_128_GCM_SHA256
+    0x13, 0x02,                       // TLS_AES_256_GCM_SHA384
+    0x01, 0x00,                       // Compression Methods length: 1, 0x00 (null)
+    0x00, 0x5c,                       // Extensions length: 92
     // Extension: server_name (0x0000)
-    0x00, 0x00, 0x00, 0x13,       // Type 0, length 19
-    0x00, 0x11,                   // Server Name list length: 17
-    0x00,                         // Name type: host_name (0)
-    0x00, 0x0e,                   // Name length: 14 ("www.google.com")
+    0x00, 0x00, 0x00, 0x13,           // Type 0, length 19
+    0x00, 0x11,                       // Server Name list length: 17
+    0x00,                             // Name type: host_name (0)
+    0x00, 0x0e,                       // Name length: 14 ("www.google.com")
     'w','w','w','.','g','o','o','g','l','e','.','c','o','m',
     // Extension: supported_versions (0x002b)
     0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04,
@@ -164,8 +166,10 @@ void DesyncEngine::ApplyBadChecksum(uint8_t* packet_data, size_t len, WINDIVERT_
         tcp_hdr->Checksum = htons(0xDEAD);
     }
 
-    addr.IPChecksum = 0;
-    addr.TCPChecksum = 0;
+    // Флаги контрольных сумм выставляем в 1: драйвер WinDivert и NIC не пересчитают сумму,
+    // и испорченный 0xDEAD уйдет в сеть как есть. Со сброшенными флагами фейк получил бы валидную сумму.
+    addr.IPChecksum = 1;
+    addr.TCPChecksum = 1;
 }
 
 PacketFragment DesyncEngine::CreateFakeTcpPacket(

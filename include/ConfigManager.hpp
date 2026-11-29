@@ -8,8 +8,8 @@
 namespace kfdpi {
 
 struct RuntimeConfig {
-    std::string strategy{"disorder"};      // disorder (рекомендуется для ТСПУ РФ), fake_split2, fake_disorder, split2
-    std::string split_position{"2"};       // 2 (отсекает 0x16 0x03 от тела SNI), midsld, sni
+    std::string strategy{"fake_split2"};   // fake_split2 (рекомендуется), fake_disorder, disorder, split2
+    std::string split_position{"midsld"};  // midsld (рекомендуется), sni, либо число байт (напр. 2)
     std::string fooling{"badseq,autottl"}; // badseq, autottl, badseq,autottl, badsum, none
     int fake_ttl{4};                       // TTL для фейковых пакетов (3-5 хопов)
     bool drop_quic{true};                  // Сброс исходящего QUIC на UDP 443

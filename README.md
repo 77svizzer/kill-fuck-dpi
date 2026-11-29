@@ -70,11 +70,11 @@ strategy = fake_split2
 # Позиция разделения TLS ClientHello: midsld (по центру домена), sni, или число байт (напр. 2)
 split_position = midsld
 
-# Техники обмана ТСПУ (fooling): badsum (испорченная чексумма), autottl (низкий TTL)
-fooling = badsum
+# Техники обмана ТСПУ (fooling): badseq (SeqNum вне окна), autottl (низкий TTL), badsum (испорченная чексумма)
+fooling = badseq,autottl
 
 # Значение TTL для фейковых пакетов при autottl
-fake_ttl = 6
+fake_ttl = 4
 
 # Сброс исходящего QUIC на UDP 443 для моментального 4K в YouTube
 drop_quic = true

@@ -218,7 +218,7 @@ int main() {
         assert(res);
         assert(frags.size() == 3);
 
-        // Fragment 0: Fake TLS ClientHello (186 bytes)
+        // Fragment 0: Fake TLS ClientHello (40 байт заголовков + 146 байт ClientHello)
         auto& fake = frags[0];
         assert(fake.is_fake);
         assert(fake.buffer.size() == 186);
@@ -264,8 +264,8 @@ int main() {
     }
 
     // Restore default configuration on disk
-    cfgMgr.SetPreset("disorder", "badseq,autottl", true);
-    std::cout << "[PASS] Restored default preset (disorder, badseq,autottl) in config.ini.\n";
+    cfgMgr.SetPreset("fake_split2", "badseq,autottl", true);
+    std::cout << "[PASS] Restored default preset (fake_split2, badseq,autottl) in config.ini.\n";
 
     std::cout << "\n===================================================================\n";
     std::cout << " [ALL TESTS PASSED] 100% genuine packet logic and checksums confirmed!\n";

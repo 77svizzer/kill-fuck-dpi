@@ -24,6 +24,7 @@
 
 #define SERVICE_NAME         "KillFuckDPI"
 #define SERVICE_DISPLAY_NAME "KILL F#CK DPI Service"
+#define WM_DIVERT_FAILED     (WM_USER + 101)  // Ошибка открытия WinDivert в воркере -> окно GUI
 
 static std::atomic<bool> g_running(false);
 static std::atomic<HANDLE> g_divert_handle{INVALID_HANDLE_VALUE};
@@ -47,9 +48,9 @@ static LONG WINAPI CrashHandler(EXCEPTION_POINTERS*) {
 void stop_divert() {
     g_running = false;
     HANDLE handle = g_divert_handle.exchange(INVALID_HANDLE_VALUE);
+    // Сначала останавливаем приём: зависший WinDivertRecv в воркере должен вернуться с ошибкой
     if (handle != INVALID_HANDLE_VALUE) {
         WinDivertShutdown(handle, WINDIVERT_SHUTDOWN_BOTH);
-        WinDivertClose(handle);
     }
     // Только внешний поток (не сам воркер) выполняет блокирующий join
     if (!t_is_worker_thread && std::this_thread::get_id() != g_worker_thread.get_id()) {
@@ -57,6 +58,10 @@ void stop_divert() {
         if (g_worker_thread.joinable() && std::this_thread::get_id() != g_worker_thread.get_id()) {
             g_worker_thread.join();
         }
+    }
+    // Закрываем хэндл только после выхода воркера из WinDivertRecv
+    if (handle != INVALID_HANDLE_VALUE) {
+        WinDivertClose(handle);
     }
     // Полная выгрузка драйвера WinDivert из ядра Windows,
     // чтобы интернет никогда не ломался при закрытии или перезагрузке
@@ -86,13 +91,17 @@ static void packet_loop(bool is_service) {
 
     g_divert_handle = WinDivertOpen(filter.c_str(), WINDIVERT_LAYER_NETWORK, 0, 0);
     if (g_divert_handle == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
         g_running = false;
         if (!is_service) {
-            DWORD err = GetLastError();
             std::cerr << "[ОШИБКА] Не удалось инициализировать WinDivert (Код: " << err << ")\n";
             if (err == ERROR_FILE_NOT_FOUND) {
                 std::cerr << "-> Файлы WinDivert64.sys или WinDivert.dll отсутствуют рядом с exe!\n";
             }
+        }
+        // В GUI окно узнаёт об ошибке и не показывает обход как активный (в консоли окна нет)
+        if (HWND gui_hwnd = FindWindowW(L"KillFuckDpiGuiWindow", NULL)) {
+            PostMessageW(gui_hwnd, WM_DIVERT_FAILED, static_cast<WPARAM>(err), 0);
         }
         return;
     }

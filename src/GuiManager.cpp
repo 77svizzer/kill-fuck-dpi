@@ -22,6 +22,8 @@
 #define ID_TRAY_TOGGLE  2002
 #define ID_TRAY_EXIT    2003
 
+#define WM_DIVERT_FAILED (WM_USER + 101)  // Должен совпадать с main.cpp
+
 // Внешние объявления из main.cpp
 extern void start_divert_worker();
 extern void stop_divert();
@@ -102,8 +104,8 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
         hwnd_main_, (HMENU)ID_COMBO_PRESET, hInstance, NULL
     );
     SendMessageW(hwnd_combo_preset_, WM_SETFONT, (WPARAM)hfont_body_, TRUE);
-    SendMessageW(hwnd_combo_preset_, CB_ADDSTRING, 0, (LPARAM)L"Disorder (Reverse Split 2b) - Стандарт ТСПУ РФ [Рекомендуется]");
-    SendMessageW(hwnd_combo_preset_, CB_ADDSTRING, 0, (LPARAM)L"Fake + BadSeq + AutoTTL - Пробитие с фейковым TLS");
+    SendMessageW(hwnd_combo_preset_, CB_ADDSTRING, 0, (LPARAM)L"Disorder (Reverse Split 2b) - без фейков, устаревший");
+    SendMessageW(hwnd_combo_preset_, CB_ADDSTRING, 0, (LPARAM)L"Fake + BadSeq + AutoTTL + midsld - Рекомендуется");
     SendMessageW(hwnd_combo_preset_, CB_ADDSTRING, 0, (LPARAM)L"Fake + Disorder - Агрессивная десинхронизация");
 
     int initial_preset = 0;
@@ -441,6 +443,26 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
                 gui.ShowContextMenu(hWnd);
             }
             break;
+
+        case WM_DIVERT_FAILED: {
+            DWORD err = static_cast<DWORD>(wParam);
+            gui.SetBypassState(false);
+            InvalidateRect(gui.hwnd_btn_toggle_, NULL, TRUE);
+
+            const wchar_t* hint = L"Запустите программу от имени администратора.";
+            if (err == ERROR_FILE_NOT_FOUND) {
+                hint = L"Не найдены WinDivert.dll или WinDivert64.sys рядом с dpi_bypass.exe.";
+            } else if (err == 577 || err == 654 || err == 1275) {
+                hint = L"Драйвер WinDivert заблокирован антивирусом или загружен старой версией.\nНажмите \"Сброс драйвера\" и попробуйте снова.";
+            } else if (err == ERROR_INVALID_PARAMETER) {
+                hint = L"Фильтр WinDivert не принят: проверьте target_ports в config.ini.";
+            }
+
+            wchar_t msg[512];
+            swprintf_s(msg, L"Не удалось запустить перехват пакетов WinDivert (код %lu).\n\n%s", err, hint);
+            MessageBoxW(hWnd, msg, L"Обход DPI не запущен", MB_OK | MB_ICONERROR);
+            break;
+        }
 
         case WM_DESTROY:
             stop_divert();
