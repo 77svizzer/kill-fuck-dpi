@@ -8,15 +8,16 @@
 namespace kfdpi {
 
 struct RuntimeConfig {
-    std::string strategy{"fake_split2"};   // fake_split2 (рекомендуется), fake_disorder, disorder, split2
+    std::string strategy{"fake_disorder"}; // fake_disorder (рекомендуется), fake_split2, disorder, split2
     std::string split_position{"midsld"};  // midsld (рекомендуется), sni, либо число байт (напр. 2)
-    std::string fooling{"badseq,autottl"}; // badseq, autottl, badseq,autottl, badsum, none
-    int fake_ttl{4};                       // TTL для фейковых пакетов (3-5 хопов)
+    std::string fooling{"badseq"};         // badseq (рекомендуется), autottl, badseq,autottl, badsum, none
+    int fake_ttl{4};                       // TTL для фейковых пакетов при включенном autottl
+    int fake_repeats{6};                   // Количество фейковых пакетов для обмана ТСПУ
     bool drop_quic{true};                  // Сброс исходящего QUIC на UDP 443
     bool discord_voice_fake{true};         // Обход голосовых каналов Discord UDP 50000-65535
     bool use_hostlists{true};              // Использование списков из папки lists/
     std::string lists_dir{"lists"};        // Путь к папке списков
-    std::vector<uint16_t> target_ports{80, 443};
+    std::vector<uint16_t> target_ports{80, 443, 2053, 2083, 2087, 2096, 8443};
     std::string config_file{"config.ini"};
 };
 

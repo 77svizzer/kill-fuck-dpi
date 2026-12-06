@@ -66,7 +66,8 @@ bool ProtocolParser::Parse(uint8_t* packet_buf, size_t packet_len, ParsedPacket&
 
         if (out.dst_port == 443) {
             out.l7 = L7Protocol::QUIC_Initial;
-        } else if (out.dst_port >= 50000 && out.dst_port <= 65535 && out.payload_len > 0) {
+        } else if (((out.dst_port >= 19294 && out.dst_port <= 19344) ||
+                    (out.dst_port >= 50000 && out.dst_port <= 65535)) && out.payload_len > 0) {
             out.l7 = L7Protocol::Discord_Voice_UDP;
             out.is_discord_voice = true;
         }

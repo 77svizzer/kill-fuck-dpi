@@ -45,6 +45,11 @@ bool ConfigManager::Load(const std::string& path) {
             config_.fooling = val_lower;
         } else if (key == "fake_ttl") {
             try { config_.fake_ttl = std::stoi(val); } catch (...) {}
+        } else if (key == "fake_repeats") {
+            try {
+                int r = std::stoi(val);
+                if (r >= 1 && r <= 20) config_.fake_repeats = r;
+            } catch (...) {}
         } else if (key == "drop_quic") {
             config_.drop_quic = (val_lower == "true" || val_lower == "1" || val_lower == "yes");
         } else if (key == "discord_voice_fake") {
@@ -131,9 +136,9 @@ std::string ConfigManager::BuildFilter() const {
         ss << " or (udp and udp.DstPort == 443)";
     }
 
-    // 3. UDP 50000-65535 (Discord Voice)
+    // 3. UDP 19294-19344 и 50000-65535 (Discord Voice / STUN)
     if (config_.discord_voice_fake) {
-        ss << " or (udp and udp.DstPort >= 50000 and udp.DstPort <= 65535 and udp.PayloadLength > 0)";
+        ss << " or (udp and ((udp.DstPort >= 19294 and udp.DstPort <= 19344) or (udp.DstPort >= 50000 and udp.DstPort <= 65535)) and udp.PayloadLength > 0)";
     }
 
     // 4. Закрываем общее условие фильтрации.

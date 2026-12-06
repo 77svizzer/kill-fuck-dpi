@@ -89,9 +89,28 @@ static void packet_loop(bool is_service) {
     // Загрузка списков хостов
     kfdpi::HostlistManager::Instance().LoadLists(cfg.lists_dir);
 
-    g_divert_handle = WinDivertOpen(filter.c_str(), WINDIVERT_LAYER_NETWORK, 0, 0);
+    DWORD last_err = 0;
+    HANDLE open_handle = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        open_handle = WinDivertOpen(filter.c_str(), WINDIVERT_LAYER_NETWORK, 0, 0);
+        if (open_handle != INVALID_HANDLE_VALUE) {
+            break;
+        }
+        last_err = GetLastError();
+        if (last_err == ERROR_SERVICE_DISABLED ||
+            last_err == ERROR_SERVICE_MARKED_FOR_DELETE ||
+            last_err == ERROR_SERVICE_ALREADY_RUNNING ||
+            last_err == ERROR_SERVICE_DOES_NOT_EXIST) {
+            kfdpi::ServiceController::ForceUnloadWinDivertKernelDriver();
+            Sleep(250);
+            continue;
+        }
+        break;
+    }
+
+    g_divert_handle = open_handle;
     if (g_divert_handle == INVALID_HANDLE_VALUE) {
-        DWORD err = GetLastError();
+        DWORD err = last_err;
         g_running = false;
         if (!is_service) {
             std::cerr << "[ОШИБКА] Не удалось инициализировать WinDivert (Код: " << err << ")\n";
@@ -150,6 +169,7 @@ static void packet_loop(bool is_service) {
     }
 
     dcfg.fake_ttl = static_cast<uint8_t>(cfg.fake_ttl);
+    dcfg.fake_repeats = static_cast<uint8_t>(cfg.fake_repeats);
     dcfg.drop_quic = cfg.drop_quic;
     dcfg.discord_voice_fake = cfg.discord_voice_fake;
     dcfg.use_hostlists = cfg.use_hostlists;

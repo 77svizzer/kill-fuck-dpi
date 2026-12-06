@@ -46,11 +46,12 @@ inline bool operator&(FoolingMethod a, FoolingMethod b) {
 }
 
 struct DesyncConfig {
-    DesyncStrategy strategy{DesyncStrategy::Disorder};
-    SplitPositionMode split_mode{SplitPositionMode::Fixed};
+    DesyncStrategy strategy{DesyncStrategy::Fake_Disorder};
+    SplitPositionMode split_mode{SplitPositionMode::Midsld};
     size_t split_pos{2};
-    FoolingMethod fooling{FoolingMethod::BadSeq_AutoTTL};
+    FoolingMethod fooling{FoolingMethod::BadSeq};
     uint8_t fake_ttl{4};
+    uint8_t fake_repeats{6};
     bool drop_quic{true};
     bool discord_voice_fake{true};
     bool use_hostlists{true};

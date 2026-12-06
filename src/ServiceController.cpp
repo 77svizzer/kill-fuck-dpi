@@ -117,20 +117,29 @@ bool ServiceController::Install(const std::string& name, const std::string& disp
 
 void ServiceController::ForceUnloadWinDivertKernelDriver() {
     SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
-    if (scm) {
-        for (const char* svc_name : { "WinDivert", "WinDivert14", "KillFuckDPI" }) {
-            SC_HANDLE wd = OpenServiceA(scm, svc_name, SERVICE_STOP | DELETE | SERVICE_CHANGE_CONFIG);
-            if (wd) {
-                // Отключаем автозапуск в реестре на случай сбоев удаления
-                ChangeServiceConfigA(wd, SERVICE_NO_CHANGE, SERVICE_DISABLED, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-                SERVICE_STATUS st;
-                ControlService(wd, SERVICE_CONTROL_STOP, &st);
-                DeleteService(wd);
-                CloseServiceHandle(wd);
+    if (!scm) return;
+
+    for (const char* svc_name : { "WinDivert", "WinDivert14", "KillFuckDPI" }) {
+        SC_HANDLE wd = OpenServiceA(scm, svc_name, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE | SERVICE_CHANGE_CONFIG);
+        if (!wd) continue;
+
+        // Для собственной службы KillFuckDPI отключаем автозапуск; WinDivert не переводим в SERVICE_DISABLED,
+        // иначе повторный WinDivertOpen сразу после остановки получит ERROR_SERVICE_DISABLED (1058).
+        if (strcmp(svc_name, "KillFuckDPI") == 0) {
+            ChangeServiceConfigA(wd, SERVICE_NO_CHANGE, SERVICE_DISABLED, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+        }
+
+        SERVICE_STATUS st{};
+        if (ControlService(wd, SERVICE_CONTROL_STOP, &st)) {
+            for (int i = 0; i < 15 && st.dwCurrentState != SERVICE_STOPPED; ++i) {
+                Sleep(100);
+                if (!QueryServiceStatus(wd, &st)) break;
             }
         }
-        CloseServiceHandle(scm);
+        DeleteService(wd);
+        CloseServiceHandle(wd);
     }
+    CloseServiceHandle(scm);
 }
 
 bool ServiceController::Uninstall(const std::string& name) {

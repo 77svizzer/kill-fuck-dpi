@@ -46,6 +46,7 @@ static DesyncConfig ToDesyncConfig(const RuntimeConfig& cfg) {
     }
 
     dcfg.fake_ttl = static_cast<uint8_t>(cfg.fake_ttl);
+    dcfg.fake_repeats = static_cast<uint8_t>(cfg.fake_repeats);
     dcfg.drop_quic = cfg.drop_quic;
     dcfg.discord_voice_fake = cfg.discord_voice_fake;
     dcfg.use_hostlists = cfg.use_hostlists;
@@ -211,7 +212,9 @@ int main() {
     // Test B: Strategy = Fake_Split2 (badseq + autottl)
     {
         cfgMgr.SetPreset("fake_split2", "badseq,autottl", false);
-        DesyncEngine engine(ToDesyncConfig(cfgMgr.Get()));
+        DesyncConfig dcfgB = ToDesyncConfig(cfgMgr.Get());
+        dcfgB.fake_repeats = 1;
+        DesyncEngine engine(dcfgB);
 
         std::vector<PacketFragment> frags;
         bool res = engine.Process(ipv4_pkt.data(), ipv4_pkt.size(), addr, parsed, frags);
@@ -263,9 +266,86 @@ int main() {
         std::cout << "[PASS] IPv6 Disorder strategy: Seg2 (535b) & Seg1 (62b) valid RFC 1071 checksums!\n";
     }
 
+    // Test D: Fake_Disorder 3-segment multidisorder (1, midsld) + 6 fakes + BadSeq/BadAck
+    {
+        cfgMgr.SetPreset("fake_disorder", "badseq", false);
+        DesyncConfig dcfg = ToDesyncConfig(cfgMgr.Get());
+        dcfg.fake_repeats = 6;
+        dcfg.split_mode = SplitPositionMode::Midsld;
+        DesyncEngine engine(dcfg);
+
+        ParsedPacket parsed_sni = parsed;
+        parsed_sni.midsld_offset = 120;
+        std::vector<PacketFragment> frags;
+        bool res = engine.Process(ipv4_pkt.data(), ipv4_pkt.size(), addr, parsed_sni, frags);
+        assert(res);
+        assert(frags.size() == 9); // 6 fakes + 3 segments (Seg3, Seg2, Seg1)
+
+        PWINDIVERT_TCPHDR tcp_f = nullptr;
+        WinDivertHelperParsePacket(frags[0].buffer.data(), static_cast<UINT>(frags[0].buffer.size()), nullptr, nullptr, nullptr, nullptr, nullptr, &tcp_f, nullptr, nullptr, nullptr, nullptr, nullptr);
+        assert(tcp_f != nullptr);
+        assert(ntohl(tcp_f->SeqNum) == orig_seq - 10000);
+        assert(ntohl(tcp_f->AckNum) == 12345 - 66000);
+
+        // Verify reverse order: Seg3 (offset 120), Seg2 (offset 1, len 119), Seg1 (offset 0, len 1)
+        assert(frags[6].buffer.size() == 40 + (477 - 120));
+        assert(frags[7].buffer.size() == 40 + 119);
+        assert(frags[8].buffer.size() == 40 + 1);
+        std::cout << "[PASS] IPv4 Fake_Disorder multidisorder (1, midsld) + 6 fakes + BadSeq/BadAck verified!\n";
+    }
+
+    // Test E: UDP 443 QUIC Drop -> ICMP Port Unreachable (Outbound = 0)
+    {
+        std::vector<uint8_t> udp_pkt(20 + 8 + 1200, 0);
+        auto* ip = reinterpret_cast<PWINDIVERT_IPHDR>(udp_pkt.data());
+        ip->Version = 4; ip->HdrLength = 5; ip->Length = htons(static_cast<uint16_t>(udp_pkt.size()));
+        ip->TTL = 64; ip->Protocol = IPPROTO_UDP;
+        ip->SrcAddr = htonl(0xC0A80164); ip->DstAddr = htonl(0x08080808);
+        auto* udp = reinterpret_cast<PWINDIVERT_UDPHDR>(udp_pkt.data() + 20);
+        udp->SrcPort = htons(55555); udp->DstPort = htons(443);
+        udp->Length = htons(1208);
+        WinDivertHelperCalcChecksums(udp_pkt.data(), static_cast<UINT>(udp_pkt.size()), nullptr, 0);
+
+        ParsedPacket p_udp = {};
+        assert(ProtocolParser::Parse(udp_pkt.data(), udp_pkt.size(), p_udp));
+        DesyncEngine engine(ToDesyncConfig(cfgMgr.Get()));
+        std::vector<PacketFragment> frags;
+        bool res = engine.Process(udp_pkt.data(), udp_pkt.size(), addr, p_udp, frags);
+        assert(res && frags.size() == 1);
+        assert(frags[0].address.Outbound == 0);
+        PWINDIVERT_IPHDR ip_i = nullptr; PWINDIVERT_ICMPHDR icmp_h = nullptr;
+        assert(WinDivertHelperParsePacket(frags[0].buffer.data(), static_cast<UINT>(frags[0].buffer.size()), &ip_i, nullptr, nullptr, &icmp_h, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr));
+        assert(ip_i != nullptr && icmp_h != nullptr);
+        assert(icmp_h->Type == 3 && icmp_h->Code == 3);
+        assert(ip_i->Checksum != 0 && icmp_h->Checksum != 0);
+        std::cout << "[PASS] UDP 443 QUIC -> ICMP Port Unreachable fast fallback verified!\n";
+    }
+
+    // Test F: Discord Voice UDP 19300 -> 6 STUN fakes + real packet
+    {
+        std::vector<uint8_t> dc_pkt(20 + 8 + 60, 0);
+        auto* ip = reinterpret_cast<PWINDIVERT_IPHDR>(dc_pkt.data());
+        ip->Version = 4; ip->HdrLength = 5; ip->Length = htons(static_cast<uint16_t>(dc_pkt.size()));
+        ip->TTL = 64; ip->Protocol = IPPROTO_UDP;
+        ip->SrcAddr = htonl(0xC0A80164); ip->DstAddr = htonl(0x42168001);
+        auto* udp = reinterpret_cast<PWINDIVERT_UDPHDR>(dc_pkt.data() + 20);
+        udp->SrcPort = htons(50001); udp->DstPort = htons(19300);
+        udp->Length = htons(68);
+        WinDivertHelperCalcChecksums(dc_pkt.data(), static_cast<UINT>(dc_pkt.size()), nullptr, 0);
+
+        ParsedPacket p_dc = {};
+        assert(ProtocolParser::Parse(dc_pkt.data(), dc_pkt.size(), p_dc));
+        assert(p_dc.is_discord_voice);
+        DesyncEngine engine(ToDesyncConfig(cfgMgr.Get()));
+        std::vector<PacketFragment> frags;
+        assert(engine.Process(dc_pkt.data(), dc_pkt.size(), addr, p_dc, frags));
+        assert(frags.size() == 7); // 6 STUN fakes + 1 real
+        std::cout << "[PASS] Discord Voice UDP 19300 -> 6 STUN fakes + real packet verified!\n";
+    }
+
     // Restore default configuration on disk
-    cfgMgr.SetPreset("fake_split2", "badseq,autottl", true);
-    std::cout << "[PASS] Restored default preset (fake_split2, badseq,autottl) in config.ini.\n";
+    cfgMgr.SetPreset("fake_disorder", "badseq", true);
+    std::cout << "[PASS] Restored default preset (fake_disorder, badseq) in config.ini.\n";
 
     std::cout << "\n===================================================================\n";
     std::cout << " [ALL TESTS PASSED] 100% genuine packet logic and checksums confirmed!\n";

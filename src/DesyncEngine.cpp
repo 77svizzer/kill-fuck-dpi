@@ -238,12 +238,15 @@ PacketFragment DesyncEngine::CreateFakeTcpPacket(
 
     if (tcp != nullptr && parsed.tcp_hdr != nullptr) {
         if (config_.fooling & FoolingMethod::BadSeq) {
-            // BadSeq: смещаем номер последовательности на 10000 байт назад
-            // Целевой сервер (Google/Discord) отбрасывает фейк как out-of-window дубликат, а ТСПУ принимает
+            // BadSeq + BadAck (как в zapret): смещаем SeqNum на -10000 и AckNum на -66000.
+            // Сервер (Google/Cloudflare/Discord) гарантированно отбрасывает фейк без Challenge ACK, а ТСПУ принимает.
             uint32_t original_seq = ntohl(parsed.tcp_hdr->SeqNum);
+            uint32_t original_ack = ntohl(parsed.tcp_hdr->AckNum);
             tcp->SeqNum = htonl(original_seq - 10000);
+            tcp->AckNum = htonl(original_ack - 66000);
         } else {
             tcp->SeqNum = parsed.tcp_hdr->SeqNum;
+            tcp->AckNum = parsed.tcp_hdr->AckNum;
         }
         tcp->Psh = 0;
     }
@@ -297,8 +300,46 @@ bool DesyncEngine::Process(
 
     // 3. Обработка UDP трафика
     if (parsed.transport == TransportProtocol::UDP) {
-        // Сброс QUIC на порту 443 для перехода браузера на HTTP/2
+        // Сброс QUIC на порту 443: вместо тихого дропа (который вешает браузер на 30-120 сек таймаута)
+        // возвращаем локальному сокету ICMP Port Unreachable для мгновенного (0 мс) перехода на TCP/TLS.
         if (parsed.dst_port == 443 && config_.drop_quic) {
+            if (parsed.ip_ver == IpVersion::IPv4 && parsed.ip_hdr != nullptr && parsed.udp_hdr != nullptr) {
+                size_t orig_ip_len = parsed.ip_hdr->HdrLength * 4;
+                if (orig_ip_len >= 20 && packet_len >= orig_ip_len + 8) {
+                    size_t icmp_payload_len = orig_ip_len + 8;
+                    size_t total_len = sizeof(WINDIVERT_IPHDR) + sizeof(WINDIVERT_ICMPHDR) + icmp_payload_len;
+
+                    PacketFragment icmp_frag;
+                    icmp_frag.buffer.assign(total_len, 0);
+
+                    auto* ip = reinterpret_cast<PWINDIVERT_IPHDR>(icmp_frag.buffer.data());
+                    ip->Version = 4;
+                    ip->HdrLength = 5;
+                    ip->Length = htons(static_cast<uint16_t>(total_len));
+                    ip->Id = htons(ntohs(parsed.ip_hdr->Id) + 1);
+                    ip->TTL = 64;
+                    ip->Protocol = IPPROTO_ICMP;
+                    ip->SrcAddr = parsed.ip_hdr->DstAddr;
+                    ip->DstAddr = parsed.ip_hdr->SrcAddr;
+
+                    auto* icmp = reinterpret_cast<PWINDIVERT_ICMPHDR>(icmp_frag.buffer.data() + sizeof(WINDIVERT_IPHDR));
+                    icmp->Type = 3; // Destination Unreachable
+                    icmp->Code = 3; // Port Unreachable
+
+                    memcpy(
+                        icmp_frag.buffer.data() + sizeof(WINDIVERT_IPHDR) + sizeof(WINDIVERT_ICMPHDR),
+                        raw_packet,
+                        icmp_payload_len
+                    );
+
+                    icmp_frag.address = addr;
+                    icmp_frag.address.Outbound = 0; // Инжектим как входящий ответ локальному сокету
+                    FixChecksums(icmp_frag.buffer.data(), total_len, icmp_frag.address);
+
+                    out_fragments.push_back(std::move(icmp_frag));
+                    return true;
+                }
+            }
             return false;
         }
 
@@ -368,74 +409,84 @@ bool DesyncEngine::ProcessDiscordVoice(
         }
     }
 
-    // Для новой сессии генерируем фейковый STUN-пакет с малым TTL для пробития ТСПУ
-    if (is_new_session) {
-        PacketFragment fake_stun;
-        size_t header_len = parsed.header_len;
-        size_t stun_payload_len = sizeof(FAKE_STUN_REQUEST);
-        size_t total_fake_len = header_len + stun_payload_len;
+    // Для новой сессии или небольших STUN/handshake пакетов генерируем серию фейковых STUN-пакетов
+    bool is_handshake_pkt = (parsed.payload_len <= 100);
+    if (is_new_session || is_handshake_pkt) {
+        uint8_t repeats = (config_.fake_repeats >= 1 && config_.fake_repeats <= 20) ? config_.fake_repeats : 6;
+        for (uint8_t r = 0; r < repeats; ++r) {
+            PacketFragment fake_stun;
+            size_t header_len = parsed.header_len;
+            size_t stun_payload_len = sizeof(FAKE_STUN_REQUEST);
+            size_t total_fake_len = header_len + stun_payload_len;
 
-        fake_stun.buffer.resize(total_fake_len);
-        memcpy(fake_stun.buffer.data(), raw_packet, header_len);
-        memcpy(fake_stun.buffer.data() + header_len, FAKE_STUN_REQUEST, stun_payload_len);
-        fake_stun.address = addr;
-        fake_stun.is_fake = true;
+            fake_stun.buffer.resize(total_fake_len);
+            memcpy(fake_stun.buffer.data(), raw_packet, header_len);
+            memcpy(fake_stun.buffer.data() + header_len, FAKE_STUN_REQUEST, stun_payload_len);
+            fake_stun.buffer[total_fake_len - 1] = static_cast<uint8_t>(r + 1);
+            fake_stun.address = addr;
+            fake_stun.is_fake = true;
 
-        // Предварительное обновление длины IP/IPv6 и UDP ДО вызова WinDivertHelperParsePacket
-        if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
-            auto* ip_pre = reinterpret_cast<PWINDIVERT_IPHDR>(fake_stun.buffer.data());
-            ip_pre->Length = htons(static_cast<uint16_t>(total_fake_len));
-        } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
-            auto* ip6_pre = reinterpret_cast<PWINDIVERT_IPV6HDR>(fake_stun.buffer.data());
-            ip6_pre->Length = htons(static_cast<uint16_t>(total_fake_len - sizeof(WINDIVERT_IPV6HDR)));
-        }
-
-        if (parsed.udp_hdr != nullptr) {
-            size_t udp_offset = reinterpret_cast<const uint8_t*>(parsed.udp_hdr) - raw_packet;
-            if (udp_offset + sizeof(WINDIVERT_UDPHDR) <= total_fake_len) {
-                auto* udp_pre = reinterpret_cast<PWINDIVERT_UDPHDR>(fake_stun.buffer.data() + udp_offset);
-                udp_pre->Length = htons(static_cast<uint16_t>(sizeof(WINDIVERT_UDPHDR) + stun_payload_len));
-            }
-        }
-
-        PWINDIVERT_IPHDR ip = nullptr;
-        PWINDIVERT_IPV6HDR ip6 = nullptr;
-        PWINDIVERT_UDPHDR udp = nullptr;
-        BOOL parse_ok = WinDivertHelperParsePacket(
-            fake_stun.buffer.data(), static_cast<UINT>(total_fake_len),
-            &ip, &ip6, nullptr, nullptr, nullptr,
-            nullptr, &udp, nullptr, nullptr, nullptr, nullptr
-        );
-
-        // Fallback по смещениям
-        if (!parse_ok || (ip == nullptr && ip6 == nullptr) || udp == nullptr) {
             if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
-                ip = reinterpret_cast<PWINDIVERT_IPHDR>(fake_stun.buffer.data());
+                auto* ip_pre = reinterpret_cast<PWINDIVERT_IPHDR>(fake_stun.buffer.data());
+                ip_pre->Length = htons(static_cast<uint16_t>(total_fake_len));
             } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
-                ip6 = reinterpret_cast<PWINDIVERT_IPV6HDR>(fake_stun.buffer.data());
+                auto* ip6_pre = reinterpret_cast<PWINDIVERT_IPV6HDR>(fake_stun.buffer.data());
+                ip6_pre->Length = htons(static_cast<uint16_t>(total_fake_len - sizeof(WINDIVERT_IPV6HDR)));
             }
+
             if (parsed.udp_hdr != nullptr) {
                 size_t udp_offset = reinterpret_cast<const uint8_t*>(parsed.udp_hdr) - raw_packet;
                 if (udp_offset + sizeof(WINDIVERT_UDPHDR) <= total_fake_len) {
-                    udp = reinterpret_cast<PWINDIVERT_UDPHDR>(fake_stun.buffer.data() + udp_offset);
+                    auto* udp_pre = reinterpret_cast<PWINDIVERT_UDPHDR>(fake_stun.buffer.data() + udp_offset);
+                    udp_pre->Length = htons(static_cast<uint16_t>(sizeof(WINDIVERT_UDPHDR) + stun_payload_len));
                 }
             }
-        }
 
-        if (ip != nullptr) {
-            ip->Length = htons(static_cast<uint16_t>(total_fake_len));
-            ip->TTL = config_.fake_ttl;
-        } else if (ip6 != nullptr) {
-            ip6->Length = htons(static_cast<uint16_t>(total_fake_len - sizeof(WINDIVERT_IPV6HDR)));
-            ip6->HopLimit = config_.fake_ttl;
-        }
+            PWINDIVERT_IPHDR ip = nullptr;
+            PWINDIVERT_IPV6HDR ip6 = nullptr;
+            PWINDIVERT_UDPHDR udp = nullptr;
+            BOOL parse_ok = WinDivertHelperParsePacket(
+                fake_stun.buffer.data(), static_cast<UINT>(total_fake_len),
+                &ip, &ip6, nullptr, nullptr, nullptr,
+                nullptr, &udp, nullptr, nullptr, nullptr, nullptr
+            );
 
-        if (udp != nullptr) {
-            udp->Length = htons(static_cast<uint16_t>(sizeof(WINDIVERT_UDPHDR) + stun_payload_len));
-        }
+            if (!parse_ok || (ip == nullptr && ip6 == nullptr) || udp == nullptr) {
+                if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
+                    ip = reinterpret_cast<PWINDIVERT_IPHDR>(fake_stun.buffer.data());
+                } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
+                    ip6 = reinterpret_cast<PWINDIVERT_IPV6HDR>(fake_stun.buffer.data());
+                }
+                if (parsed.udp_hdr != nullptr) {
+                    size_t udp_offset = reinterpret_cast<const uint8_t*>(parsed.udp_hdr) - raw_packet;
+                    if (udp_offset + sizeof(WINDIVERT_UDPHDR) <= total_fake_len) {
+                        udp = reinterpret_cast<PWINDIVERT_UDPHDR>(fake_stun.buffer.data() + udp_offset);
+                    }
+                }
+            }
 
-        FixChecksums(fake_stun.buffer.data(), total_fake_len, fake_stun.address);
-        out_fragments.push_back(std::move(fake_stun));
+            if (ip != nullptr) {
+                ip->Length = htons(static_cast<uint16_t>(total_fake_len));
+                if (parsed.ip_hdr != nullptr) {
+                    ip->Id = htons(ntohs(parsed.ip_hdr->Id) + r + 1);
+                }
+                if (config_.fooling & FoolingMethod::AutoTTL) {
+                    ip->TTL = config_.fake_ttl;
+                }
+            } else if (ip6 != nullptr) {
+                ip6->Length = htons(static_cast<uint16_t>(total_fake_len - sizeof(WINDIVERT_IPV6HDR)));
+                if (config_.fooling & FoolingMethod::AutoTTL) {
+                    ip6->HopLimit = config_.fake_ttl;
+                }
+            }
+
+            if (udp != nullptr) {
+                udp->Length = htons(static_cast<uint16_t>(sizeof(WINDIVERT_UDPHDR) + stun_payload_len));
+            }
+
+            FixChecksums(fake_stun.buffer.data(), total_fake_len, fake_stun.address);
+            out_fragments.push_back(std::move(fake_stun));
+        }
     }
 
     // Реальный голосовой пакет
@@ -479,128 +530,100 @@ bool DesyncEngine::ProcessTcp(
         split_pos = (parsed.payload_len > 2) ? 2 : 1;
     }
 
-    // Шаг 1: Формирование фейкового пакета (если стратегия fake_*)
+    // Шаг 1: Формирование фейковых пакетов (если стратегия fake_*)
     bool use_fake = (config_.strategy == DesyncStrategy::Fake_Split2 || config_.strategy == DesyncStrategy::Fake_Disorder);
     if (use_fake && is_tls) {
-        PacketFragment fake = CreateFakeTcpPacket(raw_packet, parsed, addr);
-        out_fragments.push_back(std::move(fake));
-    }
-
-    // Шаг 2: Разделение реального пакета на Seg1 и Seg2
-    size_t header_len = parsed.header_len;
-    size_t seg1_payload_len = split_pos;
-    size_t seg2_payload_len = parsed.payload_len - split_pos;
-
-    size_t seg1_total_len = header_len + seg1_payload_len;
-    size_t seg2_total_len = header_len + seg2_payload_len;
-
-    // --- СЕГМЕНТ 1 ---
-    PacketFragment frag1;
-    frag1.buffer.resize(seg1_total_len);
-    memcpy(frag1.buffer.data(), raw_packet, header_len);
-    memcpy(frag1.buffer.data() + header_len, parsed.payload, seg1_payload_len);
-    frag1.address = addr;
-
-    // Предварительное обновление длины IP/IPv6 ДО вызова WinDivertHelperParsePacket
-    if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
-        auto* ip_pre = reinterpret_cast<PWINDIVERT_IPHDR>(frag1.buffer.data());
-        ip_pre->Length = htons(static_cast<uint16_t>(seg1_total_len));
-    } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
-        auto* ip6_pre = reinterpret_cast<PWINDIVERT_IPV6HDR>(frag1.buffer.data());
-        ip6_pre->Length = htons(static_cast<uint16_t>(seg1_total_len - sizeof(WINDIVERT_IPV6HDR)));
-    }
-
-    PWINDIVERT_IPHDR ip1 = nullptr;
-    PWINDIVERT_IPV6HDR ip6_1 = nullptr;
-    PWINDIVERT_TCPHDR tcp1 = nullptr;
-    BOOL parse1_ok = WinDivertHelperParsePacket(
-        frag1.buffer.data(), static_cast<UINT>(seg1_total_len),
-        &ip1, &ip6_1, nullptr, nullptr, nullptr,
-        &tcp1, nullptr, nullptr, nullptr, nullptr, nullptr
-    );
-
-    // Fallback по смещениям
-    if (!parse1_ok || (ip1 == nullptr && ip6_1 == nullptr) || tcp1 == nullptr) {
-        if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
-            ip1 = reinterpret_cast<PWINDIVERT_IPHDR>(frag1.buffer.data());
-        } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
-            ip6_1 = reinterpret_cast<PWINDIVERT_IPV6HDR>(frag1.buffer.data());
+        uint8_t repeats = (config_.fake_repeats >= 1 && config_.fake_repeats <= 20) ? config_.fake_repeats : 1;
+        for (uint8_t r = 0; r < repeats; ++r) {
+            PacketFragment fake = CreateFakeTcpPacket(raw_packet, parsed, addr);
+            if (r > 0 && parsed.ip_hdr != nullptr) {
+                auto* ip_f = reinterpret_cast<PWINDIVERT_IPHDR>(fake.buffer.data());
+                ip_f->Id = htons(ntohs(parsed.ip_hdr->Id) + r + 10);
+                if (config_.fooling & FoolingMethod::BadSum) {
+                    ApplyBadChecksum(fake.buffer.data(), fake.buffer.size(), fake.address);
+                } else {
+                    FixChecksums(fake.buffer.data(), fake.buffer.size(), fake.address);
+                }
+            }
+            out_fragments.push_back(std::move(fake));
         }
-        if (parsed.tcp_hdr != nullptr) {
-            size_t tcp_offset = reinterpret_cast<const uint8_t*>(parsed.tcp_hdr) - raw_packet;
-            if (tcp_offset + sizeof(WINDIVERT_TCPHDR) <= seg1_total_len) {
-                tcp1 = reinterpret_cast<PWINDIVERT_TCPHDR>(frag1.buffer.data() + tcp_offset);
+    }
+
+    // Вспомогательный конструктор TCP-сегмента без дублирования кода
+    auto build_segment = [&](size_t payload_offset, size_t seg_payload_len, uint16_t ip_id_delta, uint8_t psh_flag) {
+        size_t header_len = parsed.header_len;
+        size_t total_len = header_len + seg_payload_len;
+
+        PacketFragment frag;
+        frag.buffer.resize(total_len);
+        memcpy(frag.buffer.data(), raw_packet, header_len);
+        memcpy(frag.buffer.data() + header_len, parsed.payload + payload_offset, seg_payload_len);
+        frag.address = addr;
+
+        if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
+            auto* ip_pre = reinterpret_cast<PWINDIVERT_IPHDR>(frag.buffer.data());
+            ip_pre->Length = htons(static_cast<uint16_t>(total_len));
+        } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
+            auto* ip6_pre = reinterpret_cast<PWINDIVERT_IPV6HDR>(frag.buffer.data());
+            ip6_pre->Length = htons(static_cast<uint16_t>(total_len - sizeof(WINDIVERT_IPV6HDR)));
+        }
+
+        PWINDIVERT_IPHDR ip = nullptr;
+        PWINDIVERT_IPV6HDR ip6 = nullptr;
+        PWINDIVERT_TCPHDR tcp = nullptr;
+        BOOL parse_ok = WinDivertHelperParsePacket(
+            frag.buffer.data(), static_cast<UINT>(total_len),
+            &ip, &ip6, nullptr, nullptr, nullptr,
+            &tcp, nullptr, nullptr, nullptr, nullptr, nullptr
+        );
+
+        if (!parse_ok || (ip == nullptr && ip6 == nullptr) || tcp == nullptr) {
+            if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
+                ip = reinterpret_cast<PWINDIVERT_IPHDR>(frag.buffer.data());
+            } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
+                ip6 = reinterpret_cast<PWINDIVERT_IPV6HDR>(frag.buffer.data());
+            }
+            if (parsed.tcp_hdr != nullptr) {
+                size_t tcp_offset = reinterpret_cast<const uint8_t*>(parsed.tcp_hdr) - raw_packet;
+                if (tcp_offset + sizeof(WINDIVERT_TCPHDR) <= total_len) {
+                    tcp = reinterpret_cast<PWINDIVERT_TCPHDR>(frag.buffer.data() + tcp_offset);
+                }
             }
         }
-    }
 
-    if (ip1 != nullptr) {
-        ip1->Length = htons(static_cast<uint16_t>(seg1_total_len));
-    } else if (ip6_1 != nullptr) {
-        ip6_1->Length = htons(static_cast<uint16_t>(seg1_total_len - sizeof(WINDIVERT_IPV6HDR)));
-    }
-    if (tcp1 != nullptr) {
-        tcp1->Psh = 0; // Снимаем флаг PSH с первого сегмента
-    }
-    FixChecksums(frag1.buffer.data(), seg1_total_len, frag1.address);
-
-    // --- СЕГМЕНТ 2 ---
-    PacketFragment frag2;
-    frag2.buffer.resize(seg2_total_len);
-    memcpy(frag2.buffer.data(), raw_packet, header_len);
-    memcpy(frag2.buffer.data() + header_len, parsed.payload + seg1_payload_len, seg2_payload_len);
-    frag2.address = addr;
-
-    // Предварительное обновление длины IP/IPv6 ДО вызова WinDivertHelperParsePacket
-    if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
-        auto* ip_pre = reinterpret_cast<PWINDIVERT_IPHDR>(frag2.buffer.data());
-        ip_pre->Length = htons(static_cast<uint16_t>(seg2_total_len));
-    } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
-        auto* ip6_pre = reinterpret_cast<PWINDIVERT_IPV6HDR>(frag2.buffer.data());
-        ip6_pre->Length = htons(static_cast<uint16_t>(seg2_total_len - sizeof(WINDIVERT_IPV6HDR)));
-    }
-
-    PWINDIVERT_IPHDR ip2 = nullptr;
-    PWINDIVERT_IPV6HDR ip6_2 = nullptr;
-    PWINDIVERT_TCPHDR tcp2 = nullptr;
-    BOOL parse2_ok = WinDivertHelperParsePacket(
-        frag2.buffer.data(), static_cast<UINT>(seg2_total_len),
-        &ip2, &ip6_2, nullptr, nullptr, nullptr,
-        &tcp2, nullptr, nullptr, nullptr, nullptr, nullptr
-    );
-
-    // Fallback по смещениям
-    if (!parse2_ok || (ip2 == nullptr && ip6_2 == nullptr) || tcp2 == nullptr) {
-        if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
-            ip2 = reinterpret_cast<PWINDIVERT_IPHDR>(frag2.buffer.data());
-        } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
-            ip6_2 = reinterpret_cast<PWINDIVERT_IPV6HDR>(frag2.buffer.data());
-        }
-        if (parsed.tcp_hdr != nullptr) {
-            size_t tcp_offset = reinterpret_cast<const uint8_t*>(parsed.tcp_hdr) - raw_packet;
-            if (tcp_offset + sizeof(WINDIVERT_TCPHDR) <= seg2_total_len) {
-                tcp2 = reinterpret_cast<PWINDIVERT_TCPHDR>(frag2.buffer.data() + tcp_offset);
+        if (ip != nullptr) {
+            ip->Length = htons(static_cast<uint16_t>(total_len));
+            if (parsed.ip_hdr != nullptr && ip_id_delta != 0) {
+                ip->Id = htons(ntohs(parsed.ip_hdr->Id) + ip_id_delta);
             }
+        } else if (ip6 != nullptr) {
+            ip6->Length = htons(static_cast<uint16_t>(total_len - sizeof(WINDIVERT_IPV6HDR)));
         }
-    }
 
-    if (ip2 != nullptr) {
-        ip2->Length = htons(static_cast<uint16_t>(seg2_total_len));
-        if (parsed.ip_hdr != nullptr) {
-            ip2->Id = htons(ntohs(parsed.ip_hdr->Id) + 1);
+        if (tcp != nullptr && parsed.tcp_hdr != nullptr) {
+            uint32_t original_seq = ntohl(parsed.tcp_hdr->SeqNum);
+            tcp->SeqNum = htonl(original_seq + static_cast<uint32_t>(payload_offset));
+            tcp->Psh = psh_flag;
         }
-    } else if (ip6_2 != nullptr) {
-        ip6_2->Length = htons(static_cast<uint16_t>(seg2_total_len - sizeof(WINDIVERT_IPV6HDR)));
+        FixChecksums(frag.buffer.data(), total_len, frag.address);
+        return frag;
+    };
+
+    // Шаг 2: Мультисегментная десинхронизация (1, midsld) для Fake_Disorder как в zapret
+    if (config_.strategy == DesyncStrategy::Fake_Disorder && split_pos > 2 && split_pos < parsed.payload_len) {
+        PacketFragment seg1 = build_segment(0, 1, 0, 0);
+        PacketFragment seg2 = build_segment(1, split_pos - 1, 1, 0);
+        PacketFragment seg3 = build_segment(split_pos, parsed.payload_len - split_pos, 2, parsed.tcp_hdr ? parsed.tcp_hdr->Psh : 1);
+        out_fragments.push_back(std::move(seg3));
+        out_fragments.push_back(std::move(seg2));
+        out_fragments.push_back(std::move(seg1));
+        return true;
     }
 
-    if (tcp2 != nullptr && parsed.tcp_hdr != nullptr) {
-        uint32_t original_seq = ntohl(parsed.tcp_hdr->SeqNum);
-        tcp2->SeqNum = htonl(original_seq + static_cast<uint32_t>(seg1_payload_len));
-        tcp2->Psh = parsed.tcp_hdr->Psh;
-    }
-    FixChecksums(frag2.buffer.data(), seg2_total_len, frag2.address);
+    // Стандартное разделение на 2 сегмента
+    PacketFragment frag1 = build_segment(0, split_pos, 0, 0);
+    PacketFragment frag2 = build_segment(split_pos, parsed.payload_len - split_pos, 1, parsed.tcp_hdr ? parsed.tcp_hdr->Psh : 1);
 
-    // Размещение сегментов согласно стратегии
     if (config_.strategy == DesyncStrategy::Disorder || config_.strategy == DesyncStrategy::Fake_Disorder) {
         out_fragments.push_back(std::move(frag2));
         out_fragments.push_back(std::move(frag1));
