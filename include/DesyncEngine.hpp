@@ -11,7 +11,7 @@ namespace kfdpi {
 
 struct PacketFragment {
     std::vector<uint8_t> buffer;
-    WINDIVERT_ADDRESS address{};
+    net::PacketAddress address{};
     bool is_fake{false};
 };
 
@@ -70,19 +70,19 @@ public:
     bool Process(
         uint8_t* raw_packet,
         size_t packet_len,
-        const WINDIVERT_ADDRESS& addr,
+        const net::PacketAddress& addr,
         const ParsedPacket& parsed,
         std::vector<PacketFragment>& out_fragments
     );
 
-    static void FixChecksums(uint8_t* packet_data, size_t len, WINDIVERT_ADDRESS& addr);
-    static void ApplyBadChecksum(uint8_t* packet_data, size_t len, WINDIVERT_ADDRESS& addr);
+    static void FixChecksums(uint8_t* packet_data, size_t len, net::PacketAddress& addr);
+    static void ApplyBadChecksum(uint8_t* packet_data, size_t len, net::PacketAddress& addr);
 
 private:
     bool ProcessTcp(
         uint8_t* raw_packet,
         size_t packet_len,
-        const WINDIVERT_ADDRESS& addr,
+        const net::PacketAddress& addr,
         const ParsedPacket& parsed,
         ProfileType profile,
         std::vector<PacketFragment>& out_fragments
@@ -91,7 +91,7 @@ private:
     bool ProcessDiscordVoice(
         uint8_t* raw_packet,
         size_t packet_len,
-        const WINDIVERT_ADDRESS& addr,
+        const net::PacketAddress& addr,
         const ParsedPacket& parsed,
         std::vector<PacketFragment>& out_fragments
     );
@@ -99,7 +99,7 @@ private:
     PacketFragment CreateFakeTcpPacket(
         uint8_t* raw_packet,
         const ParsedPacket& parsed,
-        const WINDIVERT_ADDRESS& addr
+        const net::PacketAddress& addr
     );
 
     DesyncConfig config_;

@@ -51,50 +51,49 @@ static const uint8_t FAKE_STUN_REQUEST[] = {
     0x70, 0x6b, 0x74, 0x66, 0x61, 0x6b, 0x65, 0x73, 0x74, 0x75, 0x6e, 0x01
 };
 
-void DesyncEngine::FixChecksums(uint8_t* packet_data, size_t len, WINDIVERT_ADDRESS& addr) {
-    if (!packet_data || len < sizeof(WINDIVERT_IPHDR)) {
+void DesyncEngine::FixChecksums(uint8_t* packet_data, size_t len, net::PacketAddress& addr) {
+    if (!packet_data || len < sizeof(net::IpHdr)) {
         return;
     }
 
     // Защитная синхронизация L3: гарантируем совпадение длины заголовка с размером буфера
     uint8_t version = (packet_data[0] >> 4) & 0x0F;
     if (version == 4) {
-        auto* ip = reinterpret_cast<PWINDIVERT_IPHDR>(packet_data);
+        auto* ip = reinterpret_cast<net::PIpHdr>(packet_data);
         ip->Length = htons(static_cast<uint16_t>(len));
-    } else if (version == 6 && len >= sizeof(WINDIVERT_IPV6HDR)) {
-        auto* ip6 = reinterpret_cast<PWINDIVERT_IPV6HDR>(packet_data);
-        ip6->Length = htons(static_cast<uint16_t>(len - sizeof(WINDIVERT_IPV6HDR)));
+    } else if (version == 6 && len >= sizeof(net::Ipv6Hdr)) {
+        auto* ip6 = reinterpret_cast<net::PIpv6Hdr>(packet_data);
+        ip6->Length = htons(static_cast<uint16_t>(len - sizeof(net::Ipv6Hdr)));
     }
 
-    PWINDIVERT_IPHDR ip_hdr = nullptr;
-    PWINDIVERT_IPV6HDR ip6_hdr = nullptr;
-    PWINDIVERT_TCPHDR tcp_hdr = nullptr;
-    PWINDIVERT_UDPHDR udp_hdr = nullptr;
+    net::PIpHdr ip_hdr = nullptr;
+    net::PIpv6Hdr ip6_hdr = nullptr;
+    net::PTcpHdr tcp_hdr = nullptr;
+    net::PUdpHdr udp_hdr = nullptr;
 
-    BOOL parse_ok = WinDivertHelperParsePacket(
-        packet_data, static_cast<UINT>(len),
+    bool parse_ok = net::ParsePacket(
+        packet_data, len,
         &ip_hdr, &ip6_hdr, nullptr,
         nullptr, nullptr,
         &tcp_hdr, &udp_hdr,
-        nullptr, nullptr,
         nullptr, nullptr
     );
 
     // Двухуровневый fallback: прямое извлечение указателей при сбое парсера
     if (!parse_ok || (ip_hdr == nullptr && ip6_hdr == nullptr)) {
         if (version == 4) {
-            ip_hdr = reinterpret_cast<PWINDIVERT_IPHDR>(packet_data);
-        } else if (version == 6 && len >= sizeof(WINDIVERT_IPV6HDR)) {
-            ip6_hdr = reinterpret_cast<PWINDIVERT_IPV6HDR>(packet_data);
+            ip_hdr = reinterpret_cast<net::PIpHdr>(packet_data);
+        } else if (version == 6 && len >= sizeof(net::Ipv6Hdr)) {
+            ip6_hdr = reinterpret_cast<net::PIpv6Hdr>(packet_data);
         }
     }
     if (!parse_ok || (tcp_hdr == nullptr && udp_hdr == nullptr)) {
-        size_t ip_len = (version == 4 && ip_hdr) ? (ip_hdr->HdrLength * 4) : sizeof(WINDIVERT_IPV6HDR);
+        size_t ip_len = (version == 4 && ip_hdr) ? (ip_hdr->HdrLength * 4) : sizeof(net::Ipv6Hdr);
         uint8_t proto = (version == 4 && ip_hdr) ? ip_hdr->Protocol : (ip6_hdr ? ip6_hdr->NextHdr : 0);
-        if (proto == IPPROTO_TCP && len >= ip_len + sizeof(WINDIVERT_TCPHDR)) {
-            tcp_hdr = reinterpret_cast<PWINDIVERT_TCPHDR>(packet_data + ip_len);
-        } else if (proto == IPPROTO_UDP && len >= ip_len + sizeof(WINDIVERT_UDPHDR)) {
-            udp_hdr = reinterpret_cast<PWINDIVERT_UDPHDR>(packet_data + ip_len);
+        if (proto == IPPROTO_TCP && len >= ip_len + sizeof(net::TcpHdr)) {
+            tcp_hdr = reinterpret_cast<net::PTcpHdr>(packet_data + ip_len);
+        } else if (proto == IPPROTO_UDP && len >= ip_len + sizeof(net::UdpHdr)) {
+            udp_hdr = reinterpret_cast<net::PUdpHdr>(packet_data + ip_len);
         }
     }
 
@@ -109,7 +108,7 @@ void DesyncEngine::FixChecksums(uint8_t* packet_data, size_t len, WINDIVERT_ADDR
     }
 
     // Вычисляем 100% реальные контрольные суммы прямо в буфер пакета (nullptr вместо &addr)
-    WinDivertHelperCalcChecksums(packet_data, static_cast<UINT>(len), nullptr, 0);
+    net::CalcChecksums(packet_data, len, nullptr, 0);
 
     // Сбрасываем флаги NDIS оффлоада, чтобы сетевая карта отправляла готовые суммы без сбоев
     addr.IPChecksum = 0;
@@ -117,41 +116,41 @@ void DesyncEngine::FixChecksums(uint8_t* packet_data, size_t len, WINDIVERT_ADDR
     addr.UDPChecksum = 0;
 }
 
-void DesyncEngine::ApplyBadChecksum(uint8_t* packet_data, size_t len, WINDIVERT_ADDRESS& addr) {
-    if (!packet_data || len < sizeof(WINDIVERT_IPHDR)) {
+void DesyncEngine::ApplyBadChecksum(uint8_t* packet_data, size_t len, net::PacketAddress& addr) {
+    if (!packet_data || len < sizeof(net::IpHdr)) {
         return;
     }
 
     uint8_t version = (packet_data[0] >> 4) & 0x0F;
     if (version == 4) {
-        auto* ip = reinterpret_cast<PWINDIVERT_IPHDR>(packet_data);
+        auto* ip = reinterpret_cast<net::PIpHdr>(packet_data);
         ip->Length = htons(static_cast<uint16_t>(len));
-    } else if (version == 6 && len >= sizeof(WINDIVERT_IPV6HDR)) {
-        auto* ip6 = reinterpret_cast<PWINDIVERT_IPV6HDR>(packet_data);
-        ip6->Length = htons(static_cast<uint16_t>(len - sizeof(WINDIVERT_IPV6HDR)));
+    } else if (version == 6 && len >= sizeof(net::Ipv6Hdr)) {
+        auto* ip6 = reinterpret_cast<net::PIpv6Hdr>(packet_data);
+        ip6->Length = htons(static_cast<uint16_t>(len - sizeof(net::Ipv6Hdr)));
     }
 
-    PWINDIVERT_IPHDR ip_hdr = nullptr;
-    PWINDIVERT_IPV6HDR ip6_hdr = nullptr;
-    PWINDIVERT_TCPHDR tcp_hdr = nullptr;
+    net::PIpHdr ip_hdr = nullptr;
+    net::PIpv6Hdr ip6_hdr = nullptr;
+    net::PTcpHdr tcp_hdr = nullptr;
 
-    BOOL parse_ok = WinDivertHelperParsePacket(
-        packet_data, static_cast<UINT>(len),
+    bool parse_ok = net::ParsePacket(
+        packet_data, len,
         &ip_hdr, &ip6_hdr, nullptr, nullptr, nullptr,
-        &tcp_hdr, nullptr, nullptr, nullptr, nullptr, nullptr
+        &tcp_hdr, nullptr, nullptr, nullptr
     );
 
     if (!parse_ok || (ip_hdr == nullptr && ip6_hdr == nullptr)) {
         if (version == 4) {
-            ip_hdr = reinterpret_cast<PWINDIVERT_IPHDR>(packet_data);
-        } else if (version == 6 && len >= sizeof(WINDIVERT_IPV6HDR)) {
-            ip6_hdr = reinterpret_cast<PWINDIVERT_IPV6HDR>(packet_data);
+            ip_hdr = reinterpret_cast<net::PIpHdr>(packet_data);
+        } else if (version == 6 && len >= sizeof(net::Ipv6Hdr)) {
+            ip6_hdr = reinterpret_cast<net::PIpv6Hdr>(packet_data);
         }
     }
     if (!parse_ok || tcp_hdr == nullptr) {
-        size_t ip_len = (version == 4 && ip_hdr) ? (ip_hdr->HdrLength * 4) : sizeof(WINDIVERT_IPV6HDR);
-        if (len >= ip_len + sizeof(WINDIVERT_TCPHDR)) {
-            tcp_hdr = reinterpret_cast<PWINDIVERT_TCPHDR>(packet_data + ip_len);
+        size_t ip_len = (version == 4 && ip_hdr) ? (ip_hdr->HdrLength * 4) : sizeof(net::Ipv6Hdr);
+        if (len >= ip_len + sizeof(net::TcpHdr)) {
+            tcp_hdr = reinterpret_cast<net::PTcpHdr>(packet_data + ip_len);
         }
     }
 
@@ -159,7 +158,7 @@ void DesyncEngine::ApplyBadChecksum(uint8_t* packet_data, size_t len, WINDIVERT_
     if (ip_hdr != nullptr) {
         ip_hdr->Checksum = 0;
     }
-    WinDivertHelperCalcChecksums(packet_data, static_cast<UINT>(len), nullptr, WINDIVERT_HELPER_NO_TCP_CHECKSUM);
+    net::CalcChecksums(packet_data, len, nullptr, net::kNoTcpChecksum);
 
     // 2. Искажаем TCP сумму
     if (tcp_hdr != nullptr) {
@@ -175,7 +174,7 @@ void DesyncEngine::ApplyBadChecksum(uint8_t* packet_data, size_t len, WINDIVERT_
 PacketFragment DesyncEngine::CreateFakeTcpPacket(
     uint8_t* raw_packet,
     const ParsedPacket& parsed,
-    const WINDIVERT_ADDRESS& addr
+    const net::PacketAddress& addr
 ) {
     PacketFragment fake;
     size_t header_len = parsed.header_len;
@@ -191,35 +190,35 @@ PacketFragment DesyncEngine::CreateFakeTcpPacket(
     fake.is_fake = true;
 
     // ОБЯЗАТЕЛЬНО: Предварительно обновляем длину IP/IPv6 в заголовке нового буфера ДО вызова парсера,
-    // иначе WinDivertHelperParsePacket бракует пакет из-за длины оригинального пакета (e.g. 517 > 186)
+    // иначе ParsePacket бракует пакет из-за длины оригинального пакета (e.g. 517 > 186)
     if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
-        auto* ip_pre = reinterpret_cast<PWINDIVERT_IPHDR>(fake.buffer.data());
+        auto* ip_pre = reinterpret_cast<net::PIpHdr>(fake.buffer.data());
         ip_pre->Length = htons(static_cast<uint16_t>(total_fake_len));
     } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
-        auto* ip6_pre = reinterpret_cast<PWINDIVERT_IPV6HDR>(fake.buffer.data());
-        ip6_pre->Length = htons(static_cast<uint16_t>(total_fake_len - sizeof(WINDIVERT_IPV6HDR)));
+        auto* ip6_pre = reinterpret_cast<net::PIpv6Hdr>(fake.buffer.data());
+        ip6_pre->Length = htons(static_cast<uint16_t>(total_fake_len - sizeof(net::Ipv6Hdr)));
     }
 
-    PWINDIVERT_IPHDR ip = nullptr;
-    PWINDIVERT_IPV6HDR ip6 = nullptr;
-    PWINDIVERT_TCPHDR tcp = nullptr;
-    BOOL parse_ok = WinDivertHelperParsePacket(
-        fake.buffer.data(), static_cast<UINT>(total_fake_len),
+    net::PIpHdr ip = nullptr;
+    net::PIpv6Hdr ip6 = nullptr;
+    net::PTcpHdr tcp = nullptr;
+    bool parse_ok = net::ParsePacket(
+        fake.buffer.data(), total_fake_len,
         &ip, &ip6, nullptr, nullptr, nullptr,
-        &tcp, nullptr, nullptr, nullptr, nullptr, nullptr
+        &tcp, nullptr, nullptr, nullptr
     );
 
     // Прямой fallback по смещениям на случай нестандартных пакетов
     if (!parse_ok || (ip == nullptr && ip6 == nullptr) || tcp == nullptr) {
         if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
-            ip = reinterpret_cast<PWINDIVERT_IPHDR>(fake.buffer.data());
+            ip = reinterpret_cast<net::PIpHdr>(fake.buffer.data());
         } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
-            ip6 = reinterpret_cast<PWINDIVERT_IPV6HDR>(fake.buffer.data());
+            ip6 = reinterpret_cast<net::PIpv6Hdr>(fake.buffer.data());
         }
         if (parsed.tcp_hdr != nullptr) {
             size_t tcp_offset = reinterpret_cast<const uint8_t*>(parsed.tcp_hdr) - raw_packet;
-            if (tcp_offset + sizeof(WINDIVERT_TCPHDR) <= total_fake_len) {
-                tcp = reinterpret_cast<PWINDIVERT_TCPHDR>(fake.buffer.data() + tcp_offset);
+            if (tcp_offset + sizeof(net::TcpHdr) <= total_fake_len) {
+                tcp = reinterpret_cast<net::PTcpHdr>(fake.buffer.data() + tcp_offset);
             }
         }
     }
@@ -230,7 +229,7 @@ PacketFragment DesyncEngine::CreateFakeTcpPacket(
             ip->TTL = config_.fake_ttl;
         }
     } else if (ip6 != nullptr) {
-        ip6->Length = htons(static_cast<uint16_t>(total_fake_len - sizeof(WINDIVERT_IPV6HDR)));
+        ip6->Length = htons(static_cast<uint16_t>(total_fake_len - sizeof(net::Ipv6Hdr)));
         if (config_.fooling & FoolingMethod::AutoTTL) {
             ip6->HopLimit = config_.fake_ttl;
         }
@@ -263,7 +262,7 @@ PacketFragment DesyncEngine::CreateFakeTcpPacket(
 bool DesyncEngine::Process(
     uint8_t* raw_packet,
     size_t packet_len,
-    const WINDIVERT_ADDRESS& addr,
+    const net::PacketAddress& addr,
     const ParsedPacket& parsed,
     std::vector<PacketFragment>& out_fragments
 ) {
@@ -307,12 +306,12 @@ bool DesyncEngine::Process(
                 size_t orig_ip_len = parsed.ip_hdr->HdrLength * 4;
                 if (orig_ip_len >= 20 && packet_len >= orig_ip_len + 8) {
                     size_t icmp_payload_len = orig_ip_len + 8;
-                    size_t total_len = sizeof(WINDIVERT_IPHDR) + sizeof(WINDIVERT_ICMPHDR) + icmp_payload_len;
+                    size_t total_len = sizeof(net::IpHdr) + sizeof(net::IcmpHdr) + icmp_payload_len;
 
                     PacketFragment icmp_frag;
                     icmp_frag.buffer.assign(total_len, 0);
 
-                    auto* ip = reinterpret_cast<PWINDIVERT_IPHDR>(icmp_frag.buffer.data());
+                    auto* ip = reinterpret_cast<net::PIpHdr>(icmp_frag.buffer.data());
                     ip->Version = 4;
                     ip->HdrLength = 5;
                     ip->Length = htons(static_cast<uint16_t>(total_len));
@@ -322,12 +321,12 @@ bool DesyncEngine::Process(
                     ip->SrcAddr = parsed.ip_hdr->DstAddr;
                     ip->DstAddr = parsed.ip_hdr->SrcAddr;
 
-                    auto* icmp = reinterpret_cast<PWINDIVERT_ICMPHDR>(icmp_frag.buffer.data() + sizeof(WINDIVERT_IPHDR));
+                    auto* icmp = reinterpret_cast<net::PIcmpHdr>(icmp_frag.buffer.data() + sizeof(net::IpHdr));
                     icmp->Type = 3; // Destination Unreachable
                     icmp->Code = 3; // Port Unreachable
 
                     memcpy(
-                        icmp_frag.buffer.data() + sizeof(WINDIVERT_IPHDR) + sizeof(WINDIVERT_ICMPHDR),
+                        icmp_frag.buffer.data() + sizeof(net::IpHdr) + sizeof(net::IcmpHdr),
                         raw_packet,
                         icmp_payload_len
                     );
@@ -372,7 +371,7 @@ bool DesyncEngine::Process(
 bool DesyncEngine::ProcessDiscordVoice(
     uint8_t* raw_packet,
     size_t packet_len,
-    const WINDIVERT_ADDRESS& addr,
+    const net::PacketAddress& addr,
     const ParsedPacket& parsed,
     std::vector<PacketFragment>& out_fragments
 ) {
@@ -427,40 +426,40 @@ bool DesyncEngine::ProcessDiscordVoice(
             fake_stun.is_fake = true;
 
             if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
-                auto* ip_pre = reinterpret_cast<PWINDIVERT_IPHDR>(fake_stun.buffer.data());
+                auto* ip_pre = reinterpret_cast<net::PIpHdr>(fake_stun.buffer.data());
                 ip_pre->Length = htons(static_cast<uint16_t>(total_fake_len));
             } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
-                auto* ip6_pre = reinterpret_cast<PWINDIVERT_IPV6HDR>(fake_stun.buffer.data());
-                ip6_pre->Length = htons(static_cast<uint16_t>(total_fake_len - sizeof(WINDIVERT_IPV6HDR)));
+                auto* ip6_pre = reinterpret_cast<net::PIpv6Hdr>(fake_stun.buffer.data());
+                ip6_pre->Length = htons(static_cast<uint16_t>(total_fake_len - sizeof(net::Ipv6Hdr)));
             }
 
             if (parsed.udp_hdr != nullptr) {
                 size_t udp_offset = reinterpret_cast<const uint8_t*>(parsed.udp_hdr) - raw_packet;
-                if (udp_offset + sizeof(WINDIVERT_UDPHDR) <= total_fake_len) {
-                    auto* udp_pre = reinterpret_cast<PWINDIVERT_UDPHDR>(fake_stun.buffer.data() + udp_offset);
-                    udp_pre->Length = htons(static_cast<uint16_t>(sizeof(WINDIVERT_UDPHDR) + stun_payload_len));
+                if (udp_offset + sizeof(net::UdpHdr) <= total_fake_len) {
+                    auto* udp_pre = reinterpret_cast<net::PUdpHdr>(fake_stun.buffer.data() + udp_offset);
+                    udp_pre->Length = htons(static_cast<uint16_t>(sizeof(net::UdpHdr) + stun_payload_len));
                 }
             }
 
-            PWINDIVERT_IPHDR ip = nullptr;
-            PWINDIVERT_IPV6HDR ip6 = nullptr;
-            PWINDIVERT_UDPHDR udp = nullptr;
-            BOOL parse_ok = WinDivertHelperParsePacket(
-                fake_stun.buffer.data(), static_cast<UINT>(total_fake_len),
+            net::PIpHdr ip = nullptr;
+            net::PIpv6Hdr ip6 = nullptr;
+            net::PUdpHdr udp = nullptr;
+            bool parse_ok = net::ParsePacket(
+                fake_stun.buffer.data(), total_fake_len,
                 &ip, &ip6, nullptr, nullptr, nullptr,
-                nullptr, &udp, nullptr, nullptr, nullptr, nullptr
+                nullptr, &udp, nullptr, nullptr
             );
 
             if (!parse_ok || (ip == nullptr && ip6 == nullptr) || udp == nullptr) {
                 if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
-                    ip = reinterpret_cast<PWINDIVERT_IPHDR>(fake_stun.buffer.data());
+                    ip = reinterpret_cast<net::PIpHdr>(fake_stun.buffer.data());
                 } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
-                    ip6 = reinterpret_cast<PWINDIVERT_IPV6HDR>(fake_stun.buffer.data());
+                    ip6 = reinterpret_cast<net::PIpv6Hdr>(fake_stun.buffer.data());
                 }
                 if (parsed.udp_hdr != nullptr) {
                     size_t udp_offset = reinterpret_cast<const uint8_t*>(parsed.udp_hdr) - raw_packet;
-                    if (udp_offset + sizeof(WINDIVERT_UDPHDR) <= total_fake_len) {
-                        udp = reinterpret_cast<PWINDIVERT_UDPHDR>(fake_stun.buffer.data() + udp_offset);
+                    if (udp_offset + sizeof(net::UdpHdr) <= total_fake_len) {
+                        udp = reinterpret_cast<net::PUdpHdr>(fake_stun.buffer.data() + udp_offset);
                     }
                 }
             }
@@ -474,14 +473,14 @@ bool DesyncEngine::ProcessDiscordVoice(
                     ip->TTL = config_.fake_ttl;
                 }
             } else if (ip6 != nullptr) {
-                ip6->Length = htons(static_cast<uint16_t>(total_fake_len - sizeof(WINDIVERT_IPV6HDR)));
+                ip6->Length = htons(static_cast<uint16_t>(total_fake_len - sizeof(net::Ipv6Hdr)));
                 if (config_.fooling & FoolingMethod::AutoTTL) {
                     ip6->HopLimit = config_.fake_ttl;
                 }
             }
 
             if (udp != nullptr) {
-                udp->Length = htons(static_cast<uint16_t>(sizeof(WINDIVERT_UDPHDR) + stun_payload_len));
+                udp->Length = htons(static_cast<uint16_t>(sizeof(net::UdpHdr) + stun_payload_len));
             }
 
             FixChecksums(fake_stun.buffer.data(), total_fake_len, fake_stun.address);
@@ -501,7 +500,7 @@ bool DesyncEngine::ProcessDiscordVoice(
 bool DesyncEngine::ProcessTcp(
     uint8_t* raw_packet,
     size_t packet_len,
-    const WINDIVERT_ADDRESS& addr,
+    const net::PacketAddress& addr,
     const ParsedPacket& parsed,
     ProfileType profile,
     std::vector<PacketFragment>& out_fragments
@@ -537,7 +536,7 @@ bool DesyncEngine::ProcessTcp(
         for (uint8_t r = 0; r < repeats; ++r) {
             PacketFragment fake = CreateFakeTcpPacket(raw_packet, parsed, addr);
             if (r > 0 && parsed.ip_hdr != nullptr) {
-                auto* ip_f = reinterpret_cast<PWINDIVERT_IPHDR>(fake.buffer.data());
+                auto* ip_f = reinterpret_cast<net::PIpHdr>(fake.buffer.data());
                 ip_f->Id = htons(ntohs(parsed.ip_hdr->Id) + r + 10);
                 if (config_.fooling & FoolingMethod::BadSum) {
                     ApplyBadChecksum(fake.buffer.data(), fake.buffer.size(), fake.address);
@@ -561,32 +560,32 @@ bool DesyncEngine::ProcessTcp(
         frag.address = addr;
 
         if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
-            auto* ip_pre = reinterpret_cast<PWINDIVERT_IPHDR>(frag.buffer.data());
+            auto* ip_pre = reinterpret_cast<net::PIpHdr>(frag.buffer.data());
             ip_pre->Length = htons(static_cast<uint16_t>(total_len));
         } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
-            auto* ip6_pre = reinterpret_cast<PWINDIVERT_IPV6HDR>(frag.buffer.data());
-            ip6_pre->Length = htons(static_cast<uint16_t>(total_len - sizeof(WINDIVERT_IPV6HDR)));
+            auto* ip6_pre = reinterpret_cast<net::PIpv6Hdr>(frag.buffer.data());
+            ip6_pre->Length = htons(static_cast<uint16_t>(total_len - sizeof(net::Ipv6Hdr)));
         }
 
-        PWINDIVERT_IPHDR ip = nullptr;
-        PWINDIVERT_IPV6HDR ip6 = nullptr;
-        PWINDIVERT_TCPHDR tcp = nullptr;
-        BOOL parse_ok = WinDivertHelperParsePacket(
-            frag.buffer.data(), static_cast<UINT>(total_len),
+        net::PIpHdr ip = nullptr;
+        net::PIpv6Hdr ip6 = nullptr;
+        net::PTcpHdr tcp = nullptr;
+        bool parse_ok = net::ParsePacket(
+            frag.buffer.data(), total_len,
             &ip, &ip6, nullptr, nullptr, nullptr,
-            &tcp, nullptr, nullptr, nullptr, nullptr, nullptr
+            &tcp, nullptr, nullptr, nullptr
         );
 
         if (!parse_ok || (ip == nullptr && ip6 == nullptr) || tcp == nullptr) {
             if (parsed.ip_ver == IpVersion::IPv4 || parsed.ip_hdr != nullptr) {
-                ip = reinterpret_cast<PWINDIVERT_IPHDR>(frag.buffer.data());
+                ip = reinterpret_cast<net::PIpHdr>(frag.buffer.data());
             } else if (parsed.ip_ver == IpVersion::IPv6 || parsed.ip6_hdr != nullptr) {
-                ip6 = reinterpret_cast<PWINDIVERT_IPV6HDR>(frag.buffer.data());
+                ip6 = reinterpret_cast<net::PIpv6Hdr>(frag.buffer.data());
             }
             if (parsed.tcp_hdr != nullptr) {
                 size_t tcp_offset = reinterpret_cast<const uint8_t*>(parsed.tcp_hdr) - raw_packet;
-                if (tcp_offset + sizeof(WINDIVERT_TCPHDR) <= total_len) {
-                    tcp = reinterpret_cast<PWINDIVERT_TCPHDR>(frag.buffer.data() + tcp_offset);
+                if (tcp_offset + sizeof(net::TcpHdr) <= total_len) {
+                    tcp = reinterpret_cast<net::PTcpHdr>(frag.buffer.data() + tcp_offset);
                 }
             }
         }
@@ -597,7 +596,7 @@ bool DesyncEngine::ProcessTcp(
                 ip->Id = htons(ntohs(parsed.ip_hdr->Id) + ip_id_delta);
             }
         } else if (ip6 != nullptr) {
-            ip6->Length = htons(static_cast<uint16_t>(total_len - sizeof(WINDIVERT_IPV6HDR)));
+            ip6->Length = htons(static_cast<uint16_t>(total_len - sizeof(net::Ipv6Hdr)));
         }
 
         if (tcp != nullptr && parsed.tcp_hdr != nullptr) {

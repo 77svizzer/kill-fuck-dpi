@@ -4,8 +4,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
-#include <windows.h>
-#include "windivert.h"
+#include "NetPacket.hpp"
 
 namespace kfdpi {
 
@@ -34,10 +33,10 @@ struct ParsedPacket {
     TransportProtocol transport{TransportProtocol::Unknown};
     L7Protocol l7{L7Protocol::Unknown};
 
-    PWINDIVERT_IPHDR ip_hdr{nullptr};
-    PWINDIVERT_IPV6HDR ip6_hdr{nullptr};
-    PWINDIVERT_TCPHDR tcp_hdr{nullptr};
-    PWINDIVERT_UDPHDR udp_hdr{nullptr};
+    net::PIpHdr ip_hdr{nullptr};
+    net::PIpv6Hdr ip6_hdr{nullptr};
+    net::PTcpHdr tcp_hdr{nullptr};
+    net::PUdpHdr udp_hdr{nullptr};
 
     uint8_t* payload{nullptr};
     size_t payload_len{0};

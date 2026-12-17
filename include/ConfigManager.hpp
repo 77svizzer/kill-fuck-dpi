@@ -19,6 +19,8 @@ struct RuntimeConfig {
     std::string lists_dir{"lists"};        // Путь к папке списков
     std::vector<uint16_t> target_ports{80, 443, 2053, 2083, 2087, 2096, 8443};
     std::string config_file{"config.ini"};
+    uint16_t nfqueue_num{200};             // Номер очереди NFQUEUE для Linux
+    uint32_t fwmark{0x40000000};           // Метка пакетов для исключения петли в Linux netfilter
 };
 
 class ConfigManager {

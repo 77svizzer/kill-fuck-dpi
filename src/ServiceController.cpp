@@ -1,8 +1,20 @@
 #include "ServiceController.hpp"
-#include <shellapi.h>
 #include <iostream>
 
+#ifdef _WIN32
+#include <shellapi.h>
+#else
+#include <unistd.h>
+#include <fstream>
+#include <cstdlib>
+#include <csignal>
+#include <filesystem>
+#include "LinuxPacketDriver.hpp"
+#endif
+
 namespace kfdpi {
+
+#ifdef _WIN32
 
 static std::function<void()> g_worker_func;
 static std::function<void()> g_stop_func;
@@ -204,5 +216,82 @@ int ServiceController::RunAsService(const std::string& name, std::function<void(
     };
     return StartServiceCtrlDispatcherA(dispatch_table) ? 0 : 1;
 }
+
+#else // Linux systemd implementation
+
+bool ServiceController::IsAdmin() {
+    return geteuid() == 0;
+}
+
+bool ServiceController::Elevate(int, char*[]) {
+    return false;
+}
+
+bool ServiceController::Install(const std::string& name, const std::string& display_name, const std::string& exe_path) {
+    if (!IsAdmin()) return false;
+
+    std::string work_dir = std::filesystem::path(exe_path).parent_path().string();
+    if (work_dir.empty()) work_dir = "/";
+
+    std::string unit_path = "/etc/systemd/system/" + name + ".service";
+    std::ofstream out(unit_path, std::ios::trunc);
+    if (!out.is_open()) return false;
+
+    out << "[Unit]\n"
+        << "Description=" << display_name << "\n"
+        << "After=network-online.target\n"
+        << "Wants=network-online.target\n\n"
+        << "[Service]\n"
+        << "Type=simple\n"
+        << "WorkingDirectory=" << work_dir << "\n"
+        << "ExecStart=" << exe_path << " --service\n"
+        << "Restart=on-failure\n"
+        << "RestartSec=3\n\n"
+        << "[Install]\n"
+        << "WantedBy=multi-user.target\n";
+    out.close();
+
+    return std::system("systemctl daemon-reload >/dev/null 2>&1") == 0;
+}
+
+void ServiceController::ForceUnloadWinDivertKernelDriver() {
+    LinuxPacketDriver::CleanupFirewall();
+}
+
+bool ServiceController::Uninstall(const std::string& name) {
+    if (!IsAdmin()) return false;
+    std::string stop_cmd = "systemctl stop " + name + " >/dev/null 2>&1";
+    std::string dis_cmd = "systemctl disable " + name + " >/dev/null 2>&1";
+    (void)std::system(stop_cmd.c_str());
+    (void)std::system(dis_cmd.c_str());
+
+    std::string unit_path = "/etc/systemd/system/" + name + ".service";
+    std::error_code ec;
+    std::filesystem::remove(unit_path, ec);
+    (void)std::system("systemctl daemon-reload >/dev/null 2>&1");
+    LinuxPacketDriver::CleanupFirewall();
+    return true;
+}
+
+bool ServiceController::Start(const std::string& name) {
+    std::string cmd = "systemctl start " + name;
+    return std::system(cmd.c_str()) == 0;
+}
+
+bool ServiceController::Stop(const std::string& name) {
+    std::string cmd = "systemctl stop " + name;
+    bool ok = std::system(cmd.c_str()) == 0;
+    LinuxPacketDriver::CleanupFirewall();
+    return ok;
+}
+
+int ServiceController::RunAsService(const std::string&, std::function<void()> worker_func, std::function<void()>) {
+    if (worker_func) {
+        worker_func();
+    }
+    return 0;
+}
+
+#endif
 
 } // namespace kfdpi

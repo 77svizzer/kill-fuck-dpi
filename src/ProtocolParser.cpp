@@ -5,21 +5,20 @@
 namespace kfdpi {
 
 bool ProtocolParser::Parse(uint8_t* packet_buf, size_t packet_len, ParsedPacket& out) {
-    if (!packet_buf || packet_len < sizeof(WINDIVERT_IPHDR)) {
+    if (!packet_buf || packet_len < sizeof(net::IpHdr)) {
         return false;
     }
 
     out = ParsedPacket{};
-    UINT payload_len = 0;
-    PVOID payload_ptr = nullptr;
+    size_t payload_len = 0;
+    void* payload_ptr = nullptr;
 
-    BOOL ok = WinDivertHelperParsePacket(
-        packet_buf, static_cast<UINT>(packet_len),
+    bool ok = net::ParsePacket(
+        packet_buf, packet_len,
         &out.ip_hdr, &out.ip6_hdr, nullptr,
         nullptr, nullptr,
         &out.tcp_hdr, &out.udp_hdr,
-        &payload_ptr, &payload_len,
-        nullptr, nullptr
+        &payload_ptr, &payload_len
     );
 
     if (!ok) {

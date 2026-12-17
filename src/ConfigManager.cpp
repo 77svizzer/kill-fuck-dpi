@@ -58,6 +58,16 @@ bool ConfigManager::Load(const std::string& path) {
             config_.use_hostlists = (val_lower == "true" || val_lower == "1" || val_lower == "yes");
         } else if (key == "lists_dir") {
             config_.lists_dir = val;
+        } else if (key == "nfqueue_num") {
+            try {
+                int q = std::stoi(val);
+                if (q >= 0 && q <= 65535) config_.nfqueue_num = static_cast<uint16_t>(q);
+            } catch (...) {}
+        } else if (key == "fwmark") {
+            try {
+                unsigned long m = std::stoul(val, nullptr, 0);
+                if (m != 0) config_.fwmark = static_cast<uint32_t>(m);
+            } catch (...) {}
         } else if (key == "target_ports") {
             std::stringstream ss(val);
             std::string port_str;
