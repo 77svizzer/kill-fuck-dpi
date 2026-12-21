@@ -39,14 +39,14 @@ extern std::atomic<uint64_t> g_stat_tls, g_stat_quic, g_stat_discord_voice;
 namespace kfdpi {
 
 namespace {
-constexpr COLORREF COL_BG = RGB(13, 18, 26);
+constexpr COLORREF COL_BG = RGB(18, 18, 18);
 constexpr COLORREF COL_HEADER = COL_BG;
-constexpr COLORREF COL_CARD = RGB(23, 31, 43);
-constexpr COLORREF COL_BORDER = RGB(43, 55, 71);
-constexpr COLORREF COL_TEXT_MAIN = RGB(240, 246, 251);
-constexpr COLORREF COL_TEXT_SEC = RGB(165, 182, 201);
-constexpr COLORREF COL_ACCENT = RGB(96, 229, 199);
-constexpr COLORREF COL_SELECTED = RGB(22, 59, 59);
+constexpr COLORREF COL_CARD = RGB(27, 27, 27);
+constexpr COLORREF COL_BORDER = RGB(55, 55, 55);
+constexpr COLORREF COL_TEXT_MAIN = RGB(239, 239, 235);
+constexpr COLORREF COL_TEXT_SEC = RGB(165, 165, 160);
+constexpr COLORREF COL_ACCENT = RGB(171, 210, 162);
+constexpr COLORREF COL_SELECTED = RGB(38, 38, 38);
 constexpr COLORREF COL_BTN_RED = RGB(194, 61, 76);
 
 struct Strategy {
@@ -149,8 +149,9 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     };
     hfont_header_ = font(15, FW_BOLD);
-    hfont_title_ = font(26, FW_SEMIBOLD);
-    hfont_sub_ = font(20, FW_SEMIBOLD);
+    hfont_title_ = font(30, FW_NORMAL);
+    hfont_sub_ = CreateFontW(-25, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Consolas");
     hfont_bold_ = font(15, FW_SEMIBOLD);
     hfont_body_ = font(14, FW_NORMAL);
     hfont_small_ = font(13, FW_NORMAL);
@@ -159,7 +160,7 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
         return CreateWindowExW(0, L"BUTTON", caption, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
             x, y, w, h, hwnd_main_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInstance, NULL);
     };
-    hwnd_btn_toggle_ = button(ID_BTN_TOGGLE, L"Запустить", 404, 84, 150, 44);
+    hwnd_btn_toggle_ = button(ID_BTN_TOGGLE, L"Запустить", 404, 94, 150, 44);
     for (int i = 0; i < static_cast<int>(std::size(strategies)); ++i)
         button(ID_STRATEGY + i, strategies[i].name, 24 + i * 140, 280, 132, 44);
     button(ID_SCOPE, L"Только по спискам", 24, 368, 552, 68);
@@ -284,11 +285,11 @@ void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
     COLORREF border = selected ? COL_ACCENT : COL_BORDER;
     COLORREF ink = selected ? COL_ACCENT : COL_TEXT_MAIN;
     if (primary) {
-        fill = border = Busy() ? RGB(45, 59, 75) : COL_ACCENT;
-        ink = Busy() ? COL_TEXT_MAIN : COL_BG;
+        fill = border = COL_TEXT_MAIN;
+        ink = COL_BG;
     }
     if (pressed) {
-        fill = RGB(43, 82, 86);
+        fill = RGB(65, 65, 65);
         ink = COL_TEXT_MAIN;
     }
     if (primary) {
@@ -296,7 +297,10 @@ void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
         FillRect(dc, &rc, bg);
         DeleteObject(bg);
     } else FillRect(dc, &rc, hbr_bg_);
-    FillRoundRect(dc, rc, 16, fill, border);
+    FillRoundRect(dc, rc, 8, fill, border);
+    if (selected) {
+        FillRoundRect(dc, {12, rc.bottom - 3, rc.right - 12, rc.bottom - 1}, 1, COL_ACCENT, COL_ACCENT);
+    }
     wchar_t caption[90]{};
     GetWindowTextW(item->hwndItem, caption, 90);
     if (id == ID_SCOPE) {
@@ -305,7 +309,7 @@ void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
             L"Только TCP для доменов из списков. UDP идёт напрямую." :
             L"Обработка по config.ini, включая сайты вне списков.");
         const int x = cfg.listed_only ? 509 : 489;
-        auto track = cfg.listed_only ? COL_ACCENT : RGB(74, 88, 106);
+        auto track = cfg.listed_only ? COL_ACCENT : RGB(83, 83, 80);
         FillRoundRect(dc, {486, 22, 532, 47}, 25, track, track);
         FillRoundRect(dc, {x, 25, x + 20, 44}, 19, COL_BG, COL_BG);
     } else {
@@ -357,12 +361,12 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
         FillRoundRect(mem_dc, {x, 22 - i * 4, x + 4, 30}, 4, COL_ACCENT, COL_ACCENT);
     }
     Label(mem_dc, hfont_header_, COL_TEXT_MAIN, {50, 0, 192, 44}, L"KILL F#CK DPI");
-    Label(mem_dc, hfont_small_, COL_TEXT_SEC, {182, 0, 450, 44}, L"WinDivert");
+    Label(mem_dc, hfont_small_, COL_TEXT_SEC, {200, 0, 450, 44}, L"Управление соединением");
 
     // Кнопка Свернуть [-]
     RECT rc_min = { width - kBtnWinWidth * 2, 1, width - kBtnWinWidth, kHeaderHeight };
     if (hovered_caption_btn_ == 1) {
-        HBRUSH hbr_hov = CreateSolidBrush(RGB(32, 37, 48));
+        HBRUSH hbr_hov = CreateSolidBrush(COL_SELECTED);
         FillRect(mem_dc, &rc_min, hbr_hov);
         DeleteObject(hbr_hov);
     }
@@ -394,14 +398,15 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
     DeleteObject(hpen_cls);
 
     const auto cfg = ConfigManager::Instance().Get();
-    FillRoundRect(mem_dc, {24, 62, 576, 224}, 26, COL_CARD, COL_BORDER);
+    FillRoundRect(mem_dc, {24, 62, 576, 224}, 8, COL_CARD, COL_CARD);
     const bool running = state_ == State::Running;
     auto accent = running ? COL_ACCENT : state_ == State::Failed ? RGB(255, 139, 131) :
         state_ == State::Starting ? RGB(255, 203, 117) : COL_TEXT_SEC;
     auto title = running ? L"Обход активен" : state_ == State::Starting ? L"Запуск…" :
         state_ == State::Failed ? L"Ошибка обхода" : L"Обход остановлен";
-    FillRoundRect(mem_dc, {46, 94, 58, 106}, 12, accent, accent);
-    Label(mem_dc, hfont_title_, COL_TEXT_MAIN, {70, 76, 400, 119}, title);
+    FillRoundRect(mem_dc, {46, 77, 52, 83}, 6, accent, accent);
+    Label(mem_dc, hfont_small_, accent, {60, 68, 350, 91}, L"Текущий сеанс");
+    Label(mem_dc, hfont_title_, COL_TEXT_MAIN, {44, 90, 400, 130}, title);
 
     wchar_t detail[120]{};
     if (running) {
@@ -420,12 +425,12 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
         swprintf_s(detail, L"%s  ·  Код %lu", hint, error_);
     }
     Label(mem_dc, hfont_body_, state_ == State::Failed ? accent : COL_TEXT_SEC,
-          {46, 116, 399, 140}, detail);
-    FillRoundRect(mem_dc, {46, 151, 554, 152}, 1, COL_BORDER, COL_BORDER);
+          {46, 130, 399, 152}, detail);
+    FillRoundRect(mem_dc, {46, 163, 554, 164}, 1, COL_BORDER, COL_BORDER);
 
     auto metric = [&](int x, const wchar_t* name, uint64_t count) {
-        Label(mem_dc, hfont_small_, COL_TEXT_SEC, {x, 158, x + 155, 181}, name);
-        Label(mem_dc, hfont_sub_, COL_TEXT_MAIN, {x, 179, x + 155, 209}, std::to_wstring(count).c_str());
+        Label(mem_dc, hfont_small_, COL_TEXT_SEC, {x, 169, x + 155, 187}, name);
+        Label(mem_dc, hfont_sub_, COL_TEXT_MAIN, {x, 185, x + 155, 218}, std::to_wstring(count).c_str());
     };
     metric(46, L"Разделено ClientHello", g_stat_tls.load());
     metric(220, L"Отклонено UDP 443", g_stat_quic.load());
