@@ -56,6 +56,8 @@ static BOOL CALLBACK Exercise(HWND window, LPARAM) {
     wchar_t name[80]{};
     GetClassNameW(window, name, 80);
     if (wcscmp(name, L"KillFuckDpiGuiWindow") != 0) return TRUE;
+    assert(GetClassLongPtrW(window, GCLP_HICONSM));
+    assert(GetClassLongPtrW(window, GCLP_HICON));
     auto click = [&](int id) {
         HWND button = GetDlgItem(window, id);
         assert(button);

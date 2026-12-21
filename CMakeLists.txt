@@ -22,8 +22,11 @@ set(CORE_SOURCES
 )
 
 if (WIN32)
+    enable_language(RC)
+    include_directories(${CMAKE_CURRENT_SOURCE_DIR})
     link_directories(${CMAKE_CURRENT_SOURCE_DIR}/lib)
     add_executable(dpi_bypass
+        assets/app.rc
         ${CORE_SOURCES}
         src/GuiManager.cpp
     )
@@ -33,7 +36,7 @@ if (WIN32)
         add_executable(packet_tests tests/test_desync_integrity.cpp
             src/ConfigManager.cpp src/HostlistManager.cpp src/ProtocolParser.cpp src/DesyncEngine.cpp)
         target_link_libraries(packet_tests PRIVATE WinDivert ws2_32)
-        add_executable(gui_tests tests/test_gui.cpp src/GuiManager.cpp src/ConfigManager.cpp)
+        add_executable(gui_tests tests/test_gui.cpp src/GuiManager.cpp src/ConfigManager.cpp assets/app.rc)
         target_compile_definitions(gui_tests PRIVATE UNICODE _UNICODE)
         target_link_libraries(gui_tests PRIVATE comctl32 dwmapi shell32 user32 gdi32)
         add_test(NAME gui COMMAND gui_tests)
@@ -41,6 +44,7 @@ if (WIN32)
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/WinDivert.dll"
                 "$<TARGET_FILE_DIR:packet_tests>")
         add_test(NAME packets COMMAND packet_tests)
+        add_test(NAME config_check COMMAND dpi_bypass --check)
     endif()
     target_link_libraries(dpi_bypass PRIVATE
         WinDivert

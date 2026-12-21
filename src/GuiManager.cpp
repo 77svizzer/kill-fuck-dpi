@@ -150,6 +150,9 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInstance;
+    wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(101));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     wc.lpszClassName = CLASS_NAME;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc.hbrBackground = hbr_bg_;
@@ -238,7 +241,7 @@ void GuiManager::CreateTrayIcon(HWND hWnd) {
     nid_.uID = 1;
     nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid_.uCallbackMessage = WM_TRAYICON;
-    nid_.hIcon = LoadIconW(NULL, IDI_SHIELD);
+    nid_.hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(hWnd, GCLP_HICONSM));
     wcsncpy_s(nid_.szTip, sizeof(nid_.szTip) / sizeof(WCHAR), L"KILL F#CK DPI", _TRUNCATE);
     Shell_NotifyIconW(NIM_ADD, &nid_);
 }
@@ -464,13 +467,9 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
     SelectObject(mem_dc, old_pen);
     DeleteObject(hpen_line);
 
-    {
-        Gdiplus::Graphics logo(mem_dc);
-        logo.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        Gdiplus::Pen pen(Gdiplus::Color(GetRValue(colors.blue), GetGValue(colors.blue), GetBValue(colors.blue)), 3.5f);
-        pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
-        for (int i = 0; i < 3; ++i) logo.DrawLine(&pen, 26 + i*7, 27, 31 + i*7, 17);
-    }
+    auto logo = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101),
+        IMAGE_ICON, 24, 24, LR_SHARED));
+    DrawIconEx(mem_dc, 24, 10, logo, 24, 24, 0, nullptr, DI_NORMAL);
     Label(mem_dc, hfont_header_, colors.text, {56, 0, 300, 44}, L"KILL F#CK DPI");
     // Кнопка Свернуть [-]
     RECT rc_min = { width - kBtnWinWidth * 2, 1, width - kBtnWinWidth, kHeaderHeight };

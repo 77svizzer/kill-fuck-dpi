@@ -193,11 +193,24 @@ static void packet_loop(bool is_service) {
     std::vector<kfdpi::PacketFragment> fragments;
     auto last_stats_print = std::chrono::steady_clock::now();
 
-    DWORD receive_error = 0;
-    while (g_running) {
+    DWORD io_error = 0;
+    unsigned failed_sends = 0;
+    auto send_packet = [&](const void* data, UINT size, const WINDIVERT_ADDRESS& address, bool optional) {
+        if (WinDivertSend(handle, data, size, nullptr, &address)) {
+            if (!optional) failed_sends = 0;
+            return true;
+        }
+        const DWORD error = GetLastError();
+        // A single unreachable destination need not mean the driver failed.
+        if (!optional && (error == ERROR_INVALID_HANDLE || ++failed_sends >= 8))
+            io_error = error ? error : ERROR_WRITE_FAULT;
+        return false;
+    };
+    while (g_running && !io_error) {
         if (!WinDivertRecv(handle, packet_buf.data(), static_cast<UINT>(packet_buf.size()), &packet_len, &addr)) {
-            receive_error = GetLastError();
-            if (receive_error == ERROR_INSUFFICIENT_BUFFER) continue;
+            const DWORD error = GetLastError();
+            if (error == ERROR_INSUFFICIENT_BUFFER) continue;
+            io_error = error;
             break;
         }
 
@@ -205,7 +218,7 @@ static void packet_loop(bool is_service) {
         if (!kfdpi::ProtocolParser::Parse(packet_buf.data(), packet_len, parsed) ||
             (parsed.transport == kfdpi::TransportProtocol::TCP &&
              parsed.l7 == kfdpi::L7Protocol::Unknown)) {
-            WinDivertSend(handle, packet_buf.data(), packet_len, nullptr, &addr);
+            send_packet(packet_buf.data(), packet_len, addr, false);
             continue;
         }
 
@@ -224,10 +237,9 @@ static void packet_loop(bool is_service) {
         }
 
         for (const auto& frag : fragments) {
-            if (frag.is_fake) {
-                g_stat_fake++;
-            }
-            WinDivertSend(handle, const_cast<uint8_t*>(frag.buffer.data()), static_cast<UINT>(frag.buffer.size()), nullptr, const_cast<WINDIVERT_ADDRESS*>(&frag.address));
+            const bool sent = send_packet(frag.buffer.data(), static_cast<UINT>(frag.buffer.size()), frag.address, frag.is_fake);
+            if (sent && frag.is_fake) g_stat_fake++;
+            if (io_error) break;
         }
 
         if (!is_service) {
@@ -248,7 +260,7 @@ static void packet_loop(bool is_service) {
         g_divert_handle = INVALID_HANDLE_VALUE;
         WinDivertClose(handle);
     }
-    if (receive_error) fail(receive_error);
+    if (io_error) fail(io_error);
 }
 
 void start_divert_worker() {
@@ -277,7 +289,29 @@ int main(int argc, char* argv[]) {
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--service") {
+        if (arg == "--check") {
+            const auto cfg = kfdpi::ConfigManager::Instance().Get();
+            const auto filter = kfdpi::ConfigManager::Instance().BuildFilter();
+            const char* reason = nullptr;
+            UINT pos = 0;
+            bool ok = config_ok;
+            if (!config_ok) std::cerr << "Проверьте config.ini.\n";
+            if (!kfdpi::HostlistManager::Instance().LoadLists(cfg.lists_dir) && cfg.listed_only) {
+                std::cerr << "Нет доменов в списках: " << cfg.lists_dir << "\n";
+                ok = false;
+            }
+            if (!WinDivertHelperCompileFilter(filter.c_str(), WINDIVERT_LAYER_NETWORK, nullptr, 0, &reason, &pos)) {
+                std::cerr << "Ошибка фильтра (" << pos << "): " << (reason ? reason : "?") << "\n";
+                ok = false;
+            }
+            const DWORD attrs = GetFileAttributesW(L"WinDivert64.sys");
+            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                std::cerr << "Не найден WinDivert64.sys.\n";
+                ok = false;
+            }
+            if (ok) std::cout << "OK — настройки и фильтр проверены без запуска драйвера.\n";
+            return ok ? 0 : 1;
+        } else if (arg == "--service") {
             if (!config_ok) return 1;
             g_running = true;
             return kfdpi::ServiceController::RunAsService(SERVICE_NAME, []() {
@@ -323,6 +357,7 @@ int main(int argc, char* argv[]) {
             std::cout << "KILL F#CK DPI - Модульная C++ утилита обхода ТСПУ (версия 1.5)\n\n";
             std::cout << "Опции запуска:\n";
             std::cout << "  --gui             Запуск графической панели управления (по умолчанию при даблклике)\n";
+            std::cout << "  --check           Проверка настроек без запуска драйвера\n";
             std::cout << "  --console         Запуск в интерактивном окне консоли с логом пакетов\n";
             std::cout << "  --install         Установить службу Windows (ручной запуск)\n";
             std::cout << "  --uninstall       Остановить и удалить службу\n";

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="256" height="256" role="img" aria-labelledby="name">
+  <title id="name">KILL F#CK DPI</title>
+  <defs>
+    <linearGradient id="blue" x2=".32" y2="1">
+      <stop stop-color="#278dff"/>
+      <stop offset="1" stop-color="#004ada"/>
+    </linearGradient>
+  </defs>
+  <rect width="24" height="24" rx="6" fill="url(#blue)"/>
+  <path fill="#fff" d="M6.5 5H10L7.5 19H4zm9.1 0H21l-8 7 5.5 7H14l-5-6.5.3-1.6z"/>
+  <path fill="#77e6ff" d="M16 11h5l-.4 2h-4.9l-.7-1z"/>
+</svg>
