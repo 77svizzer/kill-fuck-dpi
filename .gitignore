@@ -15,3 +15,7 @@ Release/
 *.tmp
 .taste-skill/
 /appearance.ini
+/dpi_bypass.exe
+/PLAN.md
+/lists/ipset-*.txt
+*.backup

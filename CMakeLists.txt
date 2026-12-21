@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.15)
-project(kill_fuck_dpi LANGUAGES CXX)
+project(kill_fuck_dpi VERSION 2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if (MSVC)
-    add_compile_options(/W4 /O2 /MD /EHsc /utf-8)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_compile_options(/W4 /O2 /EHsc /utf-8)
 else()
     add_compile_options(-Wall -Wextra -O2)
 endif()

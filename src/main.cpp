@@ -170,7 +170,7 @@ static void packet_loop(bool is_service) {
 
     if (!is_service) {
         std::cout << "===================================================================\n";
-        std::cout << "        KILL F#CK DPI - Модульное ядро (C++17 Engine v1.5)         \n";
+        std::cout << "        KILL F#CK DPI - Модульное ядро (C++17 Engine v2.0)         \n";
         std::cout << "===================================================================\n";
         std::cout << " [*] Стратегия: " << cfg.strategy << " / " << cfg.split_position
                   << " / " << cfg.fooling << "\n";
@@ -354,7 +354,7 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--stop") {
             return kfdpi::ServiceController::Stop(SERVICE_NAME) ? 0 : 1;
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "KILL F#CK DPI - Модульная C++ утилита обхода ТСПУ (версия 1.5)\n\n";
+            std::cout << "KILL F#CK DPI - Модульная C++ утилита обхода ТСПУ (версия 2.0)\n\n";
             std::cout << "Опции запуска:\n";
             std::cout << "  --gui             Запуск графической панели управления (по умолчанию при даблклике)\n";
             std::cout << "  --check           Проверка настроек без запуска драйвера\n";
@@ -470,7 +470,7 @@ static int run_linux_packet_loop(bool is_service, bool manage_fw) {
 
     if (!is_service) {
         std::cout << "===================================================================\n";
-        std::cout << "        KILL F#CK DPI - Linux Engine (C++17 NFQUEUE v1.5)          \n";
+        std::cout << "        KILL F#CK DPI - Linux Engine (C++17 NFQUEUE v2.0)          \n";
         std::cout << "===================================================================\n";
         std::cout << " [*] Стратегия: " << cfg.strategy << " / " << cfg.split_position
                   << " / " << cfg.fooling << "\n";
@@ -630,7 +630,7 @@ int main(int argc, char* argv[]) {
             std::cout << "[OK] Правила netfilter (nftables/iptables) очищены.\n";
             return 0;
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "KILL F#CK DPI - Модульная C++ утилита обхода ТСПУ для Linux (версия 1.5)\n\n";
+            std::cout << "KILL F#CK DPI - Модульная C++ утилита обхода ТСПУ для Linux (версия 2.0)\n\n";
             std::cout << "Опции запуска:\n";
             std::cout << "  --console         Запуск в консоли с логом пакетов (по умолчанию)\n";
             std::cout << "  --service         Запуск в режиме службы systemd\n";

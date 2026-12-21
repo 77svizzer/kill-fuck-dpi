@@ -2,6 +2,12 @@
 
 Утилита на C++17 для обработки исходящих соединений. На Windows используется WinDivert, на Linux — NFQUEUE. Доступность конкретного сайта зависит от сети и выбранных параметров.
 
+**[Скачать v2.0 для Windows x64](https://github.com/77svizzer/kill-fuck-dpi/releases/download/v2.0/kill-fuck-dpi-2.0-win-x64.zip)** · [Все релизы](https://github.com/77svizzer/kill-fuck-dpi/releases)
+
+Распакуйте ZIP в отдельную папку. Готовый EXE входит в этот архив. В архиве исходного кода GitHub его нет.
+
+В комплект входят [WinDivert 2.2.2-A](https://github.com/basil00/WinDivert/releases/tag/v2.2.2) ([исходный код](https://github.com/basil00/WinDivert/tree/v2.2.2)) и шрифт Manrope. Лицензии находятся в `licenses` и `assets`.
+
 ## Запуск на Windows
 
 «Автозагрузка» открывает панель при входе текущего пользователя в Windows. По умолчанию она выключена. Windows может запросить права администратора. Перед перемещением папки отключите автозагрузку и включите её из нового расположения.
