@@ -30,10 +30,11 @@ private:
     void Toggle();
     void DrawOwnerButton(LPDRAWITEMSTRUCT item);
     struct Motion {
-        ULONGLONG down{}, up{};
+        ULONGLONG down{}, up{}, switched{};
         bool hover{};
     };
-    std::array<Motion, 10> motions_{};
+    std::array<Motion, 12> motions_{};
+    bool loginStart_{}, autoEnable_{true};
     bool dark_{false};
     double themeMix_{}, themeFrom_{};
     ULONGLONG themeStart_{};
@@ -43,7 +44,7 @@ private:
     void PaintWindow(HWND hWnd, HDC hdc, int width, int height);
 
     static constexpr int kWinWidth = 600;
-    static constexpr int kWinHeight = 540;
+    static constexpr int kWinHeight = 620;
     static constexpr int kHeaderHeight = 44;
     static constexpr int kBtnWinWidth = 46;
 

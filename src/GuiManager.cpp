@@ -27,6 +27,8 @@
 #define ID_BTN_CONFIG   1003
 #define ID_BTN_VERIFY   1004
 #define ID_THEME        1006
+#define ID_LOGIN        1007
+#define ID_AUTO_ENABLE  1008
 #define ID_SCOPE        1005
 #define ID_STRATEGY     1010
 
@@ -68,6 +70,33 @@ void UpdateColors(double t) {
               Mix(day.pressed, night.pressed, t), Mix(day.knob, night.knob, t)};
 }
 constexpr auto appearance = L".\\appearance.ini";
+constexpr auto loginKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr auto loginName = L"KillFuckDpi";
+
+std::wstring LoginCommand() {
+    wchar_t path[MAX_PATH]{};
+    DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!length || length + 8 >= MAX_PATH) return {};
+    return std::wstring(L"\"") + path + L"\" --gui";
+}
+
+bool StartsAtLogin() {
+    wchar_t saved[MAX_PATH]{};
+    DWORD size = sizeof(saved);
+    return RegGetValueW(HKEY_CURRENT_USER, loginKey, loginName, RRF_RT_REG_SZ,
+                        nullptr, saved, &size) == ERROR_SUCCESS &&
+           saved[0] && _wcsicmp(saved, LoginCommand().c_str()) == 0;
+}
+
+bool SetLoginStart(bool enable) {
+    if (!enable) {
+        if (!StartsAtLogin()) return true;
+        return RegDeleteKeyValueW(HKEY_CURRENT_USER, loginKey, loginName) == ERROR_SUCCESS;
+    }
+    const auto command = LoginCommand();
+    return !command.empty() && RegSetKeyValueW(HKEY_CURRENT_USER, loginKey, loginName, REG_SZ,
+        command.c_str(), static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
 constexpr UINT_PTR THEME_TIMER = 3;
 constexpr UINT_PTR MOTION_TIMER = 2;
 
@@ -144,6 +173,8 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
     const wchar_t CLASS_NAME[] = L"KillFuckDpiGuiWindow";
 
     dark_ = GetPrivateProfileIntW(L"Panel", L"Dark", 0, appearance) != 0;
+    loginStart_ = StartsAtLogin();
+    autoEnable_ = GetPrivateProfileIntW(L"Panel", L"AutoEnable", 1, appearance) != 0;
     themeMix_ = dark_ ? 1.0 : 0.0;
     UpdateColors(themeMix_);
     hbr_bg_ = CreateSolidBrush(colors.bg);
@@ -221,14 +252,17 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
     for (int i = 0; i < static_cast<int>(std::size(strategies)); ++i)
         button(ID_STRATEGY + i, strategies[i].name, 28 + i * 136, 278, 136, 38);
     button(ID_SCOPE, L"Только по спискам", 24, 368, 552, 68);
-    button(ID_BTN_CONFIG, L"Настройки", 24, 456, 176, 40);
-    button(ID_BTN_RELOAD, L"Обновить из файла", 212, 456, 176, 40);
-    button(ID_BTN_VERIFY, L"Проверить сеть", 400, 456, 176, 40);
+    button(ID_LOGIN, L"Автозагрузка", 24, 448, 270, 68);
+    button(ID_AUTO_ENABLE, L"Автовключение", 306, 448, 270, 68);
+    button(ID_BTN_CONFIG, L"Настройки", 24, 536, 176, 40);
+    button(ID_BTN_RELOAD, L"Обновить из файла", 212, 536, 176, 40);
+    button(ID_BTN_VERIFY, L"Проверить сеть", 400, 536, 176, 40);
 
     button(ID_THEME, L"Тёмная тема", 334, 4, 160, 36);
     CreateTrayIcon(hwnd_main_);
     SetTimer(hwnd_main_, 1, 500, NULL);
-    Toggle();
+    if (autoEnable_) Toggle();
+    else SetState(State::Stopped);
     ShowWindow(hwnd_main_, nCmdShow);
     UpdateWindow(hwnd_main_);
     SendMessageW(hwnd_main_, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
@@ -368,7 +402,8 @@ LRESULT CALLBACK GuiManager::ButtonProc(HWND button, UINT msg, WPARAM key, LPARA
     } else if (msg == WM_TIMER && key == MOTION_TIMER) {
         const auto now = GetTickCount64();
         if (motion.up && PressAmount(motion, now) == 0) motion.down = 0;
-        if (!motion.down || (!motion.up && now >= motion.down + 85)) KillTimer(button, MOTION_TIMER);
+        if (now >= motion.switched + 180 &&
+            (!motion.down || (!motion.up && now >= motion.down + 85))) KillTimer(button, MOTION_TIMER);
         InvalidateRect(button, nullptr, FALSE);
         return 0;
     } else if (msg == WM_NCDESTROY) {
@@ -405,7 +440,8 @@ void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
     FillRect(dc, &rc, bg);
     DeleteObject(bg);
     const auto amount = PressAmount(motion, GetTickCount64());
-    const float scale = 1.f - static_cast<float>(amount) * (id == ID_SCOPE ? .025f : .08f);
+    const bool startup = id == ID_LOGIN || id == ID_AUTO_ENABLE;
+    const float scale = 1.f - static_cast<float>(amount) * (id == ID_SCOPE || startup ? .025f : .08f);
     SetGraphicsMode(dc, GM_ADVANCED);
     XFORM xf{scale, 0, 0, scale, rc.right * (1-scale)/2, rc.bottom * (1-scale)/2};
     SetWorldTransform(dc, &xf);
@@ -432,6 +468,19 @@ void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
         const int x = 109 + static_cast<int>(std::round(20 * themeMix_));
         FillRoundRect(dc, {106, 6, 150, 30}, 23, track, track);
         FillRoundRect(dc, {x, 9, x + 18, 27}, 17, WHITE, WHITE);
+    } else if (startup) {
+        const bool login = id == ID_LOGIN;
+        const bool enabled = login ? loginStart_ : autoEnable_;
+        Label(dc, hfont_bold_, colors.text, {18, 8, 201, 33}, caption);
+        Label(dc, hfont_small_, colors.secondary, {18, 32, 201, 56},
+              login ? L"При входе в Windows" : L"Обход при запуске");
+        double t = (std::min)(1.0, (GetTickCount64() - motion.switched) / 180.0);
+        t = t * t * (3 - 2 * t);
+        if (!enabled) t = 1 - t;
+        const auto track = Mix(colors.knob, RGB(28, 121, 250), t);
+        const int x = 209 + static_cast<int>(std::round(20 * t));
+        FillRoundRect(dc, {206, 22, 252, 47}, 25, track, track);
+        FillRoundRect(dc, {x, 25, x + 20, 44}, 18, WHITE, WHITE);
     } else if (id == ID_SCOPE) {
         Label(dc, hfont_bold_, colors.text, {18, 8, 460, 33}, caption);
         Label(dc, hfont_small_, colors.secondary, {18, 32, 470, 56}, cfg.listed_only ?
@@ -567,7 +616,7 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
         if (cfg.strategy == strategy.value)
             Label(mem_dc, hfont_body_, colors.secondary, {25, 328, 576, 358}, strategy.detail);
     }
-    Label(mem_dc, hfont_small_, colors.secondary, {24, 500, 576, 536},
+    Label(mem_dc, hfont_small_, colors.secondary, {24, 580, 576, 616},
           L"Свернуть — оставить в трее. Закрыть — остановить обход.", DT_CENTER);
 
     BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
@@ -681,7 +730,25 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
 
         case WM_COMMAND: {
             const int id = LOWORD(wParam);
-            if (id == ID_THEME) {
+            if (id == ID_LOGIN || id == ID_AUTO_ENABLE) {
+                const bool login = id == ID_LOGIN;
+                bool& flag = login ? gui.loginStart_ : gui.autoEnable_;
+                const bool saved = login ? SetLoginStart(!flag) :
+                    WritePrivateProfileStringW(L"Panel", L"AutoEnable", flag ? L"0" : L"1", appearance) != FALSE;
+                if (!saved) {
+                    MessageBoxW(hWnd, login ? L"Не удалось изменить автозагрузку Windows." :
+                        L"Не удалось сохранить настройку в appearance.ini.", L"KILL F#CK DPI", MB_ICONWARNING);
+                    return 0;
+                }
+                flag = !flag;
+                HWND button = GetDlgItem(hWnd, id);
+                DWORD_PTR ref = 0;
+                if (GetWindowSubclass(button, ButtonProc, 1, &ref)) {
+                    reinterpret_cast<Motion*>(ref)->switched = GetTickCount64();
+                    SetTimer(button, MOTION_TIMER, 15, nullptr);
+                }
+                InvalidateRect(button, nullptr, FALSE);
+            } else if (id == ID_THEME) {
                 gui.dark_ = !gui.dark_;
                 gui.themeFrom_ = gui.themeMix_;
                 gui.themeStart_ = GetTickCount64();

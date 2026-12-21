@@ -11,6 +11,7 @@ std::atomic<uint64_t> g_stat_tls{1248}, g_stat_quic{36}, g_stat_discord_voice{21
 static bool running = false;
 static DWORD error = 0;
 static int starts = 0;
+static bool manual = false;
 void start_divert_worker() { running = true; ++starts; }
 void stop_divert() { running = false; }
 bool is_divert_running() { return running; }
@@ -64,8 +65,31 @@ static BOOL CALLBACK Exercise(HWND window, LPARAM) {
         SendMessageW(button, BM_CLICK, 0, 0);
     };
     SendMessageW(window, WM_TIMER, 1, 0);
+    if (manual) {
+        assert(!running && starts == 0);
+        click(1008);
+        assert(GetPrivateProfileIntW(L"Panel", L"AutoEnable", 0, L".\\appearance.ini") == 1);
+        assert(!running && starts == 0);
+        click(1001);
+        assert(running && starts == 1);
+        PostMessageW(window, WM_CLOSE, 0, 0);
+        return FALSE;
+    }
     assert(running && starts == 1);
     const int normal = Capture(window);
+    click(1008);
+    assert(GetPrivateProfileIntW(L"Panel", L"AutoEnable", 1, L".\\appearance.ini") == 0);
+    click(1007);
+    constexpr auto key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    wchar_t cmd[MAX_PATH]{};
+    DWORD size = sizeof(cmd);
+    assert(RegGetValueW(HKEY_CURRENT_USER, key, L"KillFuckDpi", RRF_RT_REG_SZ, nullptr, cmd, &size) == ERROR_SUCCESS);
+    wchar_t path[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    assert(std::wstring(cmd) == std::wstring(L"\"") + path + L"\" --gui");
+    click(1007);
+    assert(RegGetValueW(HKEY_CURRENT_USER, key, L"KillFuckDpi", RRF_RT_REG_SZ, nullptr, cmd, &size) == ERROR_FILE_NOT_FOUND);
+    click(1008);
     click(1006);
     Sleep(300);
     SendMessageW(window, WM_TIMER, 3, 0);
@@ -114,19 +138,32 @@ static BOOL CALLBACK Exercise(HWND window, LPARAM) {
     return FALSE;
 }
 
-int main() {
+int main(int argc, char**) {
+    manual = argc > 1;
+    // Redirect only this process's HKCU so clicks never change real startup entries.
+    const auto testKey = L"Software\\KfdpiGuiTest-" + std::to_wstring(GetCurrentProcessId());
+    HKEY sandbox{};
+    DWORD disposition{};
+    assert(RegCreateKeyExW(HKEY_CURRENT_USER, testKey.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS,
+                          nullptr, &sandbox, &disposition) == ERROR_SUCCESS);
+    assert(disposition == REG_CREATED_NEW_KEY);
+    assert(RegOverridePredefKey(HKEY_CURRENT_USER, sandbox) == ERROR_SUCCESS);
     namespace fs = std::filesystem;
     const auto cwd = fs::current_path();
     const auto dir = cwd / ("gui-test-" + std::to_string(GetCurrentProcessId()));
     if (!fs::create_directory(dir)) return 1;
     fs::current_path(dir);
+    if (manual) std::ofstream("appearance.ini") << "[Panel]\nAutoEnable=0\n";
     std::ofstream("config.ini") << "[General]\nstrategy = fake_disorder\n";
     SetTimer(nullptr, 0, 100, [](HWND, UINT, UINT_PTR id, DWORD) {
         KillTimer(nullptr, id);
         EnumThreadWindows(GetCurrentThreadId(), Exercise, 0);
     });
     int result = kfdpi::GuiManager::Instance().Run(GetModuleHandleW(nullptr), SW_HIDE);
-    assert(!running && starts == 6);
+    assert(!running && starts == (manual ? 1 : 6));
+    assert(RegOverridePredefKey(HKEY_CURRENT_USER, nullptr) == ERROR_SUCCESS);
+    RegCloseKey(sandbox);
+    assert(RegDeleteTreeW(HKEY_CURRENT_USER, testKey.c_str()) == ERROR_SUCCESS);
     fs::current_path(cwd);
     fs::remove(dir / "config.ini");
     fs::remove(dir / "appearance.ini");

@@ -40,6 +40,7 @@ if (WIN32)
         target_compile_definitions(gui_tests PRIVATE UNICODE _UNICODE)
         target_link_libraries(gui_tests PRIVATE comctl32 dwmapi shell32 user32 gdi32)
         add_test(NAME gui COMMAND gui_tests)
+        add_test(NAME gui_manual_start COMMAND gui_tests --manual)
         add_custom_command(TARGET packet_tests POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/WinDivert.dll"
                 "$<TARGET_FILE_DIR:packet_tests>")
