@@ -30,7 +30,8 @@ public:
         const std::string& hostname,
         uint16_t dst_port,
         TransportProtocol transport,
-        bool is_discord_voice
+        bool is_discord_voice,
+        bool listed_only = false
     ) const;
 
     bool IsHostInList(const std::string& host, const std::vector<std::string>& list) const;

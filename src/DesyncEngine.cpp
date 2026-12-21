@@ -279,12 +279,13 @@ bool DesyncEngine::Process(
 
     // 2. Определение профиля ресурса через HostlistManager
     ProfileType profile = ProfileType::General;
-    if (config_.use_hostlists) {
+    if (config_.use_hostlists || config_.listed_only) {
         profile = HostlistManager::Instance().MatchProfile(
             parsed.hostname,
             parsed.dst_port,
             parsed.transport,
-            parsed.is_discord_voice
+            parsed.is_discord_voice,
+            config_.listed_only
         );
     }
 
@@ -609,10 +610,11 @@ bool DesyncEngine::ProcessTcp(
     };
 
     // Шаг 2: Мультисегментная десинхронизация (1, midsld) для Fake_Disorder как в zapret
+    const uint8_t psh = parsed.tcp_hdr ? static_cast<uint8_t>(parsed.tcp_hdr->Psh) : uint8_t{1};
     if (config_.strategy == DesyncStrategy::Fake_Disorder && split_pos > 2 && split_pos < parsed.payload_len) {
         PacketFragment seg1 = build_segment(0, 1, 0, 0);
         PacketFragment seg2 = build_segment(1, split_pos - 1, 1, 0);
-        PacketFragment seg3 = build_segment(split_pos, parsed.payload_len - split_pos, 2, parsed.tcp_hdr ? parsed.tcp_hdr->Psh : 1);
+        PacketFragment seg3 = build_segment(split_pos, parsed.payload_len - split_pos, 2, psh);
         out_fragments.push_back(std::move(seg3));
         out_fragments.push_back(std::move(seg2));
         out_fragments.push_back(std::move(seg1));
@@ -621,7 +623,7 @@ bool DesyncEngine::ProcessTcp(
 
     // Стандартное разделение на 2 сегмента
     PacketFragment frag1 = build_segment(0, split_pos, 0, 0);
-    PacketFragment frag2 = build_segment(split_pos, parsed.payload_len - split_pos, 1, parsed.tcp_hdr ? parsed.tcp_hdr->Psh : 1);
+    PacketFragment frag2 = build_segment(split_pos, parsed.payload_len - split_pos, 1, psh);
 
     if (config_.strategy == DesyncStrategy::Disorder || config_.strategy == DesyncStrategy::Fake_Disorder) {
         out_fragments.push_back(std::move(frag2));

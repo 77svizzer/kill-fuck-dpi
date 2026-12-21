@@ -34,7 +34,6 @@
 #ifdef _WIN32
 #define SERVICE_NAME         "KillFuckDPI"
 #define SERVICE_DISPLAY_NAME "KILL F#CK DPI Service"
-#define WM_DIVERT_FAILED     (WM_USER + 101)  // Ошибка открытия WinDivert в воркере -> окно GUI
 #else
 #define SERVICE_NAME         "kill-fuck-dpi"
 #define SERVICE_DISPLAY_NAME "KILL F#CK DPI Service"
@@ -42,10 +41,11 @@
 
 static std::atomic<bool> g_running(false);
 #ifdef _WIN32
-static std::atomic<HANDLE> g_divert_handle{INVALID_HANDLE_VALUE};
+static HANDLE g_divert_handle = INVALID_HANDLE_VALUE;
 static std::thread g_worker_thread;
-static std::mutex s_worker_mutex;
-static thread_local bool t_is_worker_thread = false;
+static std::mutex s_handle_mutex;
+static std::atomic<DWORD> g_worker_error{0};
+static std::atomic<bool> g_ready{false};
 #else
 static kfdpi::LinuxPacketDriver* g_linux_driver = nullptr;
 static std::mutex s_linux_driver_mutex;
@@ -99,6 +99,7 @@ static kfdpi::DesyncConfig BuildDesyncConfig(const kfdpi::RuntimeConfig& cfg) {
     dcfg.drop_quic = cfg.drop_quic;
     dcfg.discord_voice_fake = cfg.discord_voice_fake;
     dcfg.use_hostlists = cfg.use_hostlists;
+    dcfg.listed_only = cfg.listed_only;
     return dcfg;
 }
 
@@ -106,37 +107,20 @@ void stop_divert();
 
 #ifdef _WIN32
 
-static LONG WINAPI CrashHandler(EXCEPTION_POINTERS*) {
-    stop_divert();
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-
+// The packet loop owns the handle. Other threads only wake a blocking receive.
 void stop_divert() {
-    g_running = false;
-    HANDLE handle = g_divert_handle.exchange(INVALID_HANDLE_VALUE);
-    // Сначала останавливаем приём: зависший WinDivertRecv в воркере должен вернуться с ошибкой
-    if (handle != INVALID_HANDLE_VALUE) {
-        WinDivertShutdown(handle, WINDIVERT_SHUTDOWN_BOTH);
+    {
+        std::lock_guard<std::mutex> lock(s_handle_mutex);
+        g_running = false;
+        g_ready = false;
+        if (g_divert_handle != INVALID_HANDLE_VALUE)
+            WinDivertShutdown(g_divert_handle, WINDIVERT_SHUTDOWN_RECV);
     }
-    // Только внешний поток (не сам воркер) выполняет блокирующий join
-    if (!t_is_worker_thread && std::this_thread::get_id() != g_worker_thread.get_id()) {
-        std::lock_guard<std::mutex> lock(s_worker_mutex);
-        if (g_worker_thread.joinable() && std::this_thread::get_id() != g_worker_thread.get_id()) {
-            g_worker_thread.join();
-        }
-    }
-    // Закрываем хэндл только после выхода воркера из WinDivertRecv
-    if (handle != INVALID_HANDLE_VALUE) {
-        WinDivertClose(handle);
-    }
-    // Полная выгрузка драйвера WinDivert из ядра Windows,
-    // чтобы интернет никогда не ломался при закрытии или перезагрузке
-    kfdpi::ServiceController::ForceUnloadWinDivertKernelDriver();
+    if (g_worker_thread.joinable()) g_worker_thread.join();
 }
 
-bool is_divert_running() {
-    return g_running.load() && (g_divert_handle.load() != INVALID_HANDLE_VALUE);
-}
+bool is_divert_running() { return g_ready.load(); }
+DWORD divert_error() { return g_worker_error.load(); }
 
 static BOOL WINAPI console_handler(DWORD signal) {
     if (signal == CTRL_C_EVENT || signal == CTRL_BREAK_EVENT || signal == CTRL_CLOSE_EVENT) {
@@ -148,52 +132,37 @@ static BOOL WINAPI console_handler(DWORD signal) {
 }
 
 static void packet_loop(bool is_service) {
-    g_running = true;
-    const auto& cfg = kfdpi::ConfigManager::Instance().Get();
-    std::string filter = kfdpi::ConfigManager::Instance().BuildFilter();
-
-    // Загрузка списков хостов
-    kfdpi::HostlistManager::Instance().LoadLists(cfg.lists_dir);
-
-    DWORD last_err = 0;
-    HANDLE open_handle = INVALID_HANDLE_VALUE;
-    for (int attempt = 0; attempt < 4; ++attempt) {
-        open_handle = WinDivertOpen(filter.c_str(), WINDIVERT_LAYER_NETWORK, 0, 0);
-        if (open_handle != INVALID_HANDLE_VALUE) {
-            break;
-        }
-        last_err = GetLastError();
-        if (last_err == ERROR_SERVICE_DISABLED ||
-            last_err == ERROR_SERVICE_MARKED_FOR_DELETE ||
-            last_err == ERROR_SERVICE_ALREADY_RUNNING ||
-            last_err == ERROR_SERVICE_DOES_NOT_EXIST) {
-            kfdpi::ServiceController::ForceUnloadWinDivertKernelDriver();
-            Sleep(250);
-            continue;
-        }
-        break;
-    }
-
-    g_divert_handle = open_handle;
-    if (g_divert_handle == INVALID_HANDLE_VALUE) {
-        DWORD err = last_err;
-        g_running = false;
-        if (!is_service) {
-            std::cerr << "[ОШИБКА] Не удалось инициализировать WinDivert (Код: " << err << ")\n";
-            if (err == ERROR_FILE_NOT_FOUND) {
-                std::cerr << "-> Файлы WinDivert64.sys или WinDivert.dll отсутствуют рядом с exe!\n";
-            }
-        }
-        // В GUI окно узнаёт об ошибке и не показывает обход как активный (в консоли окна нет)
-        if (HWND gui_hwnd = FindWindowW(L"KillFuckDpiGuiWindow", NULL)) {
-            PostMessageW(gui_hwnd, WM_DIVERT_FAILED, static_cast<WPARAM>(err), 0);
-        }
+    const auto cfg = kfdpi::ConfigManager::Instance().Get();
+    const auto filter = kfdpi::ConfigManager::Instance().BuildFilter();
+    auto fail = [&](DWORD error) {
+        g_ready = false;
+        if (!g_running.exchange(false)) return;
+        g_worker_error = error;
+        if (!is_service) std::cerr << "[Ошибка] Код " << error << "\n";
+    };
+    if (!kfdpi::HostlistManager::Instance().LoadLists(cfg.lists_dir) && cfg.listed_only) {
+        if (!is_service) std::cerr << "Нет доменов в списках: " << cfg.lists_dir << "\n";
+        fail(ERROR_NO_DATA);
         return;
     }
-
-    WinDivertSetParam(g_divert_handle, WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
-    WinDivertSetParam(g_divert_handle, WINDIVERT_PARAM_QUEUE_TIME, 2000);
-    WinDivertSetParam(g_divert_handle, WINDIVERT_PARAM_QUEUE_SIZE, 16 * 1024 * 1024);
+    if (!g_running) return;
+    HANDLE handle = WinDivertOpen(filter.c_str(), WINDIVERT_LAYER_NETWORK, 0, 0);
+    if (handle == INVALID_HANDLE_VALUE) {
+        fail(GetLastError());
+        return;
+    }
+    WinDivertSetParam(handle, WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
+    WinDivertSetParam(handle, WINDIVERT_PARAM_QUEUE_TIME, 2000);
+    WinDivertSetParam(handle, WINDIVERT_PARAM_QUEUE_SIZE, 16 * 1024 * 1024);
+    {
+        std::lock_guard<std::mutex> lock(s_handle_mutex);
+        if (!g_running) {
+            WinDivertClose(handle);
+            return;
+        }
+        g_divert_handle = handle;
+        g_ready = true;
+    }
 
     kfdpi::DesyncConfig dcfg = BuildDesyncConfig(cfg);
 
@@ -203,9 +172,11 @@ static void packet_loop(bool is_service) {
         std::cout << "===================================================================\n";
         std::cout << "        KILL F#CK DPI - Модульное ядро (C++17 Engine v1.5)         \n";
         std::cout << "===================================================================\n";
-        std::cout << " [*] Стратегия: " << cfg.strategy << " (midsld SNI split + " << cfg.fooling << ")\n";
-        std::cout << " [*] YouTube 4K: QUIC Drop + Fake TLS ClientHello (ВКЛ)\n";
-        std::cout << " [*] Discord: Чат (TLS SNI) + Голосовые каналы (UDP 50000-65535 Fake STUN)\n";
+        std::cout << " [*] Стратегия: " << cfg.strategy << " / " << cfg.split_position
+                  << " / " << cfg.fooling << "\n";
+        std::cout << " [*] Только по спискам: " << cfg.listed_only
+                  << " | QUIC drop: " << (cfg.drop_quic && !cfg.listed_only)
+                  << " | Voice UDP: " << (cfg.discord_voice_fake && !cfg.listed_only) << "\n";
         std::cout << " [*] Списки хостов: Google: " << kfdpi::HostlistManager::Instance().GetGoogleCount()
                   << " | General: " << kfdpi::HostlistManager::Instance().GetGeneralCount()
                   << " | Gaming: " << kfdpi::HostlistManager::Instance().GetGamingCount()
@@ -222,26 +193,27 @@ static void packet_loop(bool is_service) {
     std::vector<kfdpi::PacketFragment> fragments;
     auto last_stats_print = std::chrono::steady_clock::now();
 
+    DWORD receive_error = 0;
     while (g_running) {
-        if (!WinDivertRecv(g_divert_handle, packet_buf.data(), static_cast<UINT>(packet_buf.size()), &packet_len, &addr)) {
-            if (!g_running) break;
-            DWORD err = GetLastError();
-            if (err == ERROR_INVALID_HANDLE || err == ERROR_OPERATION_ABORTED) break;
-            continue;
+        if (!WinDivertRecv(handle, packet_buf.data(), static_cast<UINT>(packet_buf.size()), &packet_len, &addr)) {
+            receive_error = GetLastError();
+            if (receive_error == ERROR_INSUFFICIENT_BUFFER) continue;
+            break;
         }
 
         kfdpi::ParsedPacket parsed;
-        if (!kfdpi::ProtocolParser::Parse(packet_buf.data(), packet_len, parsed)) {
-            WinDivertSend(g_divert_handle, packet_buf.data(), packet_len, nullptr, &addr);
+        if (!kfdpi::ProtocolParser::Parse(packet_buf.data(), packet_len, parsed) ||
+            (parsed.transport == kfdpi::TransportProtocol::TCP &&
+             parsed.l7 == kfdpi::L7Protocol::Unknown)) {
+            WinDivertSend(handle, packet_buf.data(), packet_len, nullptr, &addr);
             continue;
         }
 
         bool send_allowed = engine.Process(packet_buf.data(), packet_len, addr, parsed, fragments);
 
-        if (!send_allowed) {
-            g_stat_quic++;
-            continue;
-        }
+        if (!send_allowed || (parsed.dst_port == 443 && parsed.transport == kfdpi::TransportProtocol::UDP &&
+            !fragments.empty() && !fragments.front().address.Outbound)) ++g_stat_quic;
+        if (!send_allowed) continue;
 
         if (parsed.is_discord_voice) {
             g_stat_discord_voice++;
@@ -255,7 +227,7 @@ static void packet_loop(bool is_service) {
             if (frag.is_fake) {
                 g_stat_fake++;
             }
-            WinDivertSend(g_divert_handle, const_cast<uint8_t*>(frag.buffer.data()), static_cast<UINT>(frag.buffer.size()), nullptr, const_cast<WINDIVERT_ADDRESS*>(&frag.address));
+            WinDivertSend(handle, const_cast<uint8_t*>(frag.buffer.data()), static_cast<UINT>(frag.buffer.size()), nullptr, const_cast<WINDIVERT_ADDRESS*>(&frag.address));
         }
 
         if (!is_service) {
@@ -270,27 +242,26 @@ static void packet_loop(bool is_service) {
         }
     }
 
-    stop_divert();
+    {
+        std::lock_guard<std::mutex> lock(s_handle_mutex);
+        g_ready = false;
+        g_divert_handle = INVALID_HANDLE_VALUE;
+        WinDivertClose(handle);
+    }
+    if (receive_error) fail(receive_error);
 }
 
 void start_divert_worker() {
     stop_divert();
-    std::lock_guard<std::mutex> lock(s_worker_mutex);
-    if (g_worker_thread.joinable() && std::this_thread::get_id() != g_worker_thread.get_id()) {
-        g_worker_thread.join();
-    }
-    g_worker_thread = std::thread([]() {
-        t_is_worker_thread = true;
-        packet_loop(true);
-    });
+    g_worker_error = 0;
+    g_stat_tls = g_stat_fake = g_stat_quic = g_stat_discord_voice = 0;
+    g_running = true;
+    g_worker_thread = std::thread(packet_loop, true);
 }
 
 int main(int argc, char* argv[]) {
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
-
-    SetUnhandledExceptionFilter(CrashHandler);
-    atexit(stop_divert);
 
     char exe_path[MAX_PATH];
     if (GetModuleFileNameA(NULL, exe_path, MAX_PATH)) {
@@ -301,18 +272,14 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // Предварительная очистка любых зависших драйверов от прошлых запусков
-    kfdpi::ServiceController::ForceUnloadWinDivertKernelDriver();
-
-    kfdpi::ConfigManager::Instance().Load("config.ini");
-    kfdpi::HostlistManager::Instance().LoadLists(kfdpi::ConfigManager::Instance().Get().lists_dir);
-
+    const bool config_ok = kfdpi::ConfigManager::Instance().Load("config.ini");
     bool force_console = false;
-    bool force_gui = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--service") {
+            if (!config_ok) return 1;
+            g_running = true;
             return kfdpi::ServiceController::RunAsService(SERVICE_NAME, []() {
                 packet_loop(true);
             }, []() {
@@ -320,8 +287,6 @@ int main(int argc, char* argv[]) {
             });
         } else if (arg == "--console") {
             force_console = true;
-        } else if (arg == "--gui") {
-            force_gui = true;
         } else if (arg == "--install") {
             if (!kfdpi::ServiceController::IsAdmin()) {
                 if (kfdpi::ServiceController::Elevate(argc, argv)) return 0;
@@ -377,9 +342,14 @@ int main(int argc, char* argv[]) {
     }
 
     if (force_console) {
+        if (!config_ok) {
+            std::cerr << "Проверьте config.ini.\n";
+            return 1;
+        }
+        g_running = true;
         SetConsoleCtrlHandler(console_handler, TRUE);
         packet_loop(false);
-        return 0;
+        return g_worker_error ? 1 : 0;
     }
 
     // Защита от одновременного запуска нескольких экземпляров GUI
@@ -428,8 +398,12 @@ static void linux_signal_handler(int) {
 }
 
 static int run_linux_packet_loop(bool is_service, bool manage_fw) {
-    const auto cfg = kfdpi::ConfigManager::Instance().Get();
-    kfdpi::HostlistManager::Instance().LoadLists(cfg.lists_dir);
+    auto cfg = kfdpi::ConfigManager::Instance().Get();
+    if (!kfdpi::HostlistManager::Instance().LoadLists(cfg.lists_dir) && cfg.listed_only) {
+        std::cerr << "Нет доменов в списках: " << cfg.lists_dir << "\n";
+        return 1;
+    }
+    if (cfg.listed_only) cfg.drop_quic = cfg.discord_voice_fake = false;
 
     kfdpi::LinuxPacketDriver driver;
     {
@@ -463,9 +437,11 @@ static int run_linux_packet_loop(bool is_service, bool manage_fw) {
         std::cout << "===================================================================\n";
         std::cout << "        KILL F#CK DPI - Linux Engine (C++17 NFQUEUE v1.5)          \n";
         std::cout << "===================================================================\n";
-        std::cout << " [*] Стратегия: " << cfg.strategy << " (midsld SNI split + " << cfg.fooling << ")\n";
-        std::cout << " [*] YouTube 4K: QUIC Drop + Fake TLS ClientHello (ВКЛ)\n";
-        std::cout << " [*] Discord: Чат (TLS SNI) + Голосовые каналы (UDP 50000-65535 Fake STUN)\n";
+        std::cout << " [*] Стратегия: " << cfg.strategy << " / " << cfg.split_position
+                  << " / " << cfg.fooling << "\n";
+        std::cout << " [*] Только по спискам: " << cfg.listed_only
+                  << " | QUIC drop: " << (cfg.drop_quic && !cfg.listed_only)
+                  << " | Voice UDP: " << (cfg.discord_voice_fake && !cfg.listed_only) << "\n";
         std::cout << " [*] Списки хостов: Google: " << kfdpi::HostlistManager::Instance().GetGoogleCount()
                   << " | General: " << kfdpi::HostlistManager::Instance().GetGeneralCount()
                   << " | Gaming: " << kfdpi::HostlistManager::Instance().GetGamingCount()
@@ -570,8 +546,7 @@ int main(int argc, char* argv[]) {
         std::filesystem::current_path(exe_path.parent_path(), ec);
     }
 
-    kfdpi::ConfigManager::Instance().Load("config.ini");
-    kfdpi::HostlistManager::Instance().LoadLists(kfdpi::ConfigManager::Instance().Get().lists_dir);
+    const bool config_ok = kfdpi::ConfigManager::Instance().Load("config.ini");
 
     bool is_service = false;
     bool manage_fw = true;
@@ -634,6 +609,10 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    if (!config_ok) {
+        std::cerr << "Проверьте config.ini.\n";
+        return 1;
+    }
     if (is_service) {
         return kfdpi::ServiceController::RunAsService(SERVICE_NAME, [&]() {
             run_linux_packet_loop(true, manage_fw);

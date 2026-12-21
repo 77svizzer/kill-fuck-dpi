@@ -1,4 +1,7 @@
 #include "ConfigManager.hpp"
+#include <charconv>
+#include <filesystem>
+#include <cctype>
 #include <fstream>
 #include <sstream>
 #include <algorithm>
@@ -19,14 +22,31 @@ static inline std::string to_lower_str(std::string s) {
     return s;
 }
 
+static bool parse_integer(const std::string& value, int& result, int maximum) {
+    auto end = value.data() + value.size();
+    auto parsed = std::from_chars(value.data(), end, result);
+    return parsed.ec == std::errc{} && parsed.ptr == end && result > 0 && result <= maximum;
+}
+
+static bool parse_switch(const std::string& value, bool& result) {
+    if (value == "true" || value == "1" || value == "yes") result = true;
+    else if (value == "false" || value == "0" || value == "no") result = false;
+    else return false;
+    return true;
+}
+
 bool ConfigManager::Load(const std::string& path) {
     std::lock_guard<std::mutex> lock(mutex_);
-    config_.config_file = path;
+    RuntimeConfig next;
+    next.config_file = path;
     std::ifstream file(path);
     if (!file.is_open()) return false;
 
     std::string line;
     while (std::getline(file, line)) {
+        if (line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
+        auto comment = line.find_first_of("#;");
+        if (comment != std::string::npos) line.erase(comment);
         line = trim_str(line);
         if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
 
@@ -38,49 +58,55 @@ bool ConfigManager::Load(const std::string& path) {
         std::string val_lower = to_lower_str(val);
 
         if (key == "strategy") {
-            config_.strategy = val_lower;
+            if (val_lower != "fake_disorder" && val_lower != "fake_split2" &&
+                val_lower != "disorder" && val_lower != "split2") return false;
+            next.strategy = val_lower;
         } else if (key == "split_position") {
-            config_.split_position = val_lower;
+            int offset;
+            if (val_lower != "midsld" && val_lower != "sni" && !parse_integer(val, offset, 65535))
+                return false;
+            next.split_position = val_lower;
         } else if (key == "fooling") {
-            config_.fooling = val_lower;
+            next.fooling = val_lower;
         } else if (key == "fake_ttl") {
-            try { config_.fake_ttl = std::stoi(val); } catch (...) {}
+            if (!parse_integer(val, next.fake_ttl, 255)) return false;
         } else if (key == "fake_repeats") {
-            try {
-                int r = std::stoi(val);
-                if (r >= 1 && r <= 20) config_.fake_repeats = r;
-            } catch (...) {}
+            if (!parse_integer(val, next.fake_repeats, 20)) return false;
         } else if (key == "drop_quic") {
-            config_.drop_quic = (val_lower == "true" || val_lower == "1" || val_lower == "yes");
+            if (!parse_switch(val_lower, next.drop_quic)) return false;
         } else if (key == "discord_voice_fake") {
-            config_.discord_voice_fake = (val_lower == "true" || val_lower == "1" || val_lower == "yes");
+            if (!parse_switch(val_lower, next.discord_voice_fake)) return false;
         } else if (key == "use_hostlists") {
-            config_.use_hostlists = (val_lower == "true" || val_lower == "1" || val_lower == "yes");
+            if (!parse_switch(val_lower, next.use_hostlists)) return false;
+        } else if (key == "listed_only") {
+            if (!parse_switch(val_lower, next.listed_only)) return false;
         } else if (key == "lists_dir") {
-            config_.lists_dir = val;
+            next.lists_dir = val;
         } else if (key == "nfqueue_num") {
             try {
                 int q = std::stoi(val);
-                if (q >= 0 && q <= 65535) config_.nfqueue_num = static_cast<uint16_t>(q);
+                if (q >= 0 && q <= 65535) next.nfqueue_num = static_cast<uint16_t>(q);
             } catch (...) {}
         } else if (key == "fwmark") {
             try {
                 unsigned long m = std::stoul(val, nullptr, 0);
-                if (m != 0) config_.fwmark = static_cast<uint32_t>(m);
+                if (m != 0) next.fwmark = static_cast<uint32_t>(m);
             } catch (...) {}
         } else if (key == "target_ports") {
             std::stringstream ss(val);
             std::string port_str;
             std::vector<uint16_t> ports;
             while (std::getline(ss, port_str, ',')) {
-                try {
-                    int p = std::stoi(trim_str(port_str));
-                    if (p > 0 && p <= 65535) ports.push_back(static_cast<uint16_t>(p));
-                } catch (...) {}
+                int p;
+                if (!parse_integer(trim_str(port_str), p, 65535)) return false;
+                ports.push_back(static_cast<uint16_t>(p));
             }
-            if (!ports.empty()) config_.target_ports = ports;
+            if (ports.empty() || val.back() == ',') return false;
+            next.target_ports = std::move(ports);
         }
     }
+    if (file.bad()) return false;
+    config_ = std::move(next);
     return true;
 }
 
@@ -89,43 +115,78 @@ RuntimeConfig ConfigManager::Get() const {
     return config_;
 }
 
-void ConfigManager::SetPreset(const std::string& strategy, const std::string& fooling, bool persist_to_disk) {
+bool ConfigManager::SetPreset(const std::string& strategy, const std::string& fooling, bool persist_to_disk) {
     std::lock_guard<std::mutex> lock(mutex_);
-    config_.strategy = strategy;
-    config_.fooling = fooling;
+    auto next = config_;
+    next.strategy = strategy;
+    next.fooling = fooling;
+    if (persist_to_disk && !Save(next, false)) return false;
+    config_ = std::move(next);
+    return true;
+}
 
-    if (persist_to_disk && !config_.config_file.empty()) {
-        std::ifstream in(config_.config_file);
-        if (in.is_open()) {
-            std::vector<std::string> lines;
-            std::string line;
-            while (std::getline(in, line)) {
-                std::string trimmed = trim_str(line);
-                if (!trimmed.empty() && trimmed[0] != '#' && trimmed[0] != ';' && trimmed[0] != '[') {
-                    size_t eq = trimmed.find('=');
-                    if (eq != std::string::npos) {
-                        std::string key = to_lower_str(trim_str(trimmed.substr(0, eq)));
-                        if (key == "strategy") {
-                            lines.push_back("strategy = " + strategy);
-                            continue;
-                        } else if (key == "fooling") {
-                            lines.push_back("fooling = " + fooling);
-                            continue;
-                        }
-                    }
-                }
-                lines.push_back(line);
+bool ConfigManager::SetListedOnly(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto next = config_;
+    next.listed_only = enabled;
+    if (!Save(next, true)) return false;
+    config_ = std::move(next);
+    return true;
+}
+
+// Write a complete sibling file before replacing the original. Called under mutex_.
+bool ConfigManager::Save(const RuntimeConfig& next, bool scope_only) {
+    std::ifstream in(next.config_file);
+    if (!in) return false;
+    std::ostringstream data;
+    bool strategy = false, fooling = false, scope = false;
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto eq = line.find('=');
+        if (eq != std::string::npos) {
+            auto key = to_lower_str(trim_str(line.substr(0, eq)));
+            if (key.compare(0, 3, "\xEF\xBB\xBF") == 0) key.erase(0, 3);
+            std::string value;
+            if (scope_only && key == "listed_only") {
+                value = next.listed_only ? "true" : "false";
+                scope = true;
+            } else if (!scope_only && key == "strategy") {
+                value = next.strategy;
+                strategy = true;
+            } else if (!scope_only && key == "fooling") {
+                value = next.fooling;
+                fooling = true;
             }
-            in.close();
-
-            std::ofstream out(config_.config_file, std::ios::trunc);
-            if (out.is_open()) {
-                for (const auto& l : lines) {
-                    out << l << "\n";
-                }
+            if (!value.empty()) {
+                auto comment = line.find_first_of("#;", eq);
+                line = line.substr(0, eq + 1) + " " + value +
+                    (comment == std::string::npos ? "" : " " + line.substr(comment));
             }
         }
+        data << line << '\n';
     }
+    if (in.bad()) return false;
+    in.close();
+    if (scope_only) {
+        if (!scope) data << "listed_only = " << (next.listed_only ? "true" : "false") << '\n';
+    } else {
+        if (!strategy) data << "strategy = " << next.strategy << '\n';
+        if (!fooling) data << "fooling = " << next.fooling << '\n';
+    }
+    namespace fs = std::filesystem;
+    const auto temp = next.config_file + ".tmp";
+    std::error_code ec;
+    if (fs::exists(temp, ec) || ec) return false;
+    std::ofstream out(temp);
+    if (!out) return false;
+    out << data.str();
+    out.close();
+    if (out) {
+        fs::rename(temp, next.config_file, ec);
+        if (!ec) return true;
+    }
+    fs::remove(temp, ec);
+    return false;
 }
 
 std::string ConfigManager::BuildFilter() const {
@@ -142,12 +203,12 @@ std::string ConfigManager::BuildFilter() const {
     ss << ") and tcp.PayloadLength > 0)";
 
     // 2. UDP 443 (QUIC drop)
-    if (config_.drop_quic) {
+    if (!config_.listed_only && config_.drop_quic) {
         ss << " or (udp and udp.DstPort == 443)";
     }
 
     // 3. UDP 19294-19344 и 50000-65535 (Discord Voice / STUN)
-    if (config_.discord_voice_fake) {
+    if (!config_.listed_only && config_.discord_voice_fake) {
         ss << " or (udp and ((udp.DstPort >= 19294 and udp.DstPort <= 19344) or (udp.DstPort >= 50000 and udp.DstPort <= 65535)) and udp.PayloadLength > 0)";
     }
 

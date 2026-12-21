@@ -39,8 +39,6 @@ if (-not $proc) {
             Write-Host "[+] Найден бинарник: $exeFound. Запуск в фоновом режиме..." -ForegroundColor Cyan
             $proc = Start-Process -FilePath $exeFound -ArgumentList "--console" -PassThru -WindowStyle Hidden
             Start-Sleep -Seconds 2
-            $proc = Get-Process -Name "dpi_bypass" -ErrorAction SilentlyContinue
-            if ($proc -is [array]) { $proc = $proc[0] }
             $startedByScript = $true
         } else {
             Write-Host "[ОШИБКА ВЕРИФИКАЦИИ] Бинарник dpi_bypass.exe не найден для автозапуска!" -ForegroundColor Red
@@ -67,30 +65,18 @@ Write-Host "[+] Процесс dpi_bypass.exe АКТИВЕН (PID: $($proc.Id), 
 # 2. Проверка драйвера перехвата пакетов WinDivert в ядре
 # ---------------------------------------------------------
 Write-Host "[*] Шаг 2: Проверка состояния драйвера WinDivert в ядре Windows..."
-$driverActive = $false
-try {
-    $scOut = sc.exe query windivert 2>&1
-    if ($scOut -match "STATE\s*:\s*[0-9]+\s+RUNNING") {
-        $driverActive = $true
-    } else {
-        $scOut14 = sc.exe query windivert14 2>&1
-        if ($scOut14 -match "STATE\s*:\s*[0-9]+\s+RUNNING") {
-            $driverActive = $true
-        }
-    }
-} catch {}
-
-if ($driverActive) {
-    Write-Host "[+] Драйвер WinDivert успешно зарегистрирован и перехватывает пакеты в ядре Windows." -ForegroundColor Green
+$drivers = Get-Service -Name 'WinDivert','WinDivert14' -ErrorAction SilentlyContinue
+if ($drivers | Where-Object Status -eq 'Running') {
+    Write-Host "[+] Служба WinDivert запущена." -ForegroundColor Green
 } else {
-    Write-Host "[!] Предупреждение: драйвер WinDivert в SCM не сообщает RUNNING. Возможно, открыт напрямую в сессии процесса." -ForegroundColor Yellow
+    Write-Host "[!] Не удалось подтвердить состояние WinDivert. Проверьте статус в окне приложения." -ForegroundColor Yellow
 }
 
 # ---------------------------------------------------------
 # 3. Функциональные тесты десинхронизации (TCP 80/443)
 # ---------------------------------------------------------
 Write-Host ""
-Write-Host "[*] Шаг 3: Тестирование пробития DPI на целевых веб-ресурсах..."
+Write-Host "[*] Шаг 3: Проверка ответа HTTPS..."
 
 $targets = @(
     @{ Name = "YouTube Web"; Url = "https://www.youtube.com" },
@@ -102,16 +88,19 @@ $targets = @(
 )
 
 $failCount = 0
+$httpErrors = 0
 
 foreach ($t in $targets) {
     Write-Host -NoNewline "[*] Проверка $($t.Name)... "
+    $elapsed = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         $res = Invoke-WebRequest -Uri $t.Url -Method Head -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
-        Write-Host "УСПЕХ ($($res.StatusCode))" -ForegroundColor Green
+        Write-Host "HTTP $($res.StatusCode) за $($elapsed.ElapsedMilliseconds) мс" -ForegroundColor Green
     } catch {
         if ($_.Exception.Response) {
             $code = [int]$_.Exception.Response.StatusCode
-            Write-Host "ДОСТУПЕН ($code)" -ForegroundColor Green
+            Write-Host "HTTP $code за $($elapsed.ElapsedMilliseconds) мс — сервер ответил с ошибкой" -ForegroundColor Yellow
+            $httpErrors++
         } else {
             Write-Host "ОШИБКА ($($_.Exception.Message))" -ForegroundColor Red
             $failCount++
@@ -120,60 +109,10 @@ foreach ($t in $targets) {
 }
 
 # ---------------------------------------------------------
-# 4. Проверка фильтрации QUIC (UDP 443)
+# 4. Контроль процесса после проверки
 # ---------------------------------------------------------
 Write-Host ""
-Write-Host "[*] Шаг 4: Проверка блокировки QUIC (UDP 443 Drop)..."
-try {
-    $udpQuic = New-Object System.Net.Sockets.UdpClient
-    $udpQuic.Client.ReceiveTimeout = 1500
-    $quicInitial = [byte[]](0xc0, 0x00, 0x00, 0x01, 0x00, 0x08, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08)
-    $udpQuic.Send($quicInitial, $quicInitial.Length, "1.1.1.1", 443) | Out-Null
-    $udpQuic.Close()
-    Write-Host "[OK] QUIC UDP 443: Пакет обработан фильтром ядра WinDivert." -ForegroundColor Green
-} catch {
-    Write-Host "[!] Исключение при отправке QUIC: $($_.Exception.Message)" -ForegroundColor Yellow
-}
-
-# ---------------------------------------------------------
-# 5. Проверка прямого прохождения UDP портов CS2 / FACEIT
-# ---------------------------------------------------------
-Write-Host ""
-Write-Host "[*] Шаг 5: Проверка аппаратного прохождения UDP портов CS2 / FACEIT (27015)..."
-try {
-    $udpClient = New-Object System.Net.Sockets.UdpClient
-    $udpClient.Client.ReceiveTimeout = 2000
-    $data = [System.Text.Encoding]::ASCII.GetBytes("ping")
-    $udpClient.Send($data, $data.Length, "8.8.8.8", 27015) | Out-Null
-    $udpClient.Close()
-    Write-Host "[OK] Игровой порт UDP 27015: Пакеты уходят беспрепятственно (чистый стек ядра WFP)." -ForegroundColor Green
-} catch {
-    Write-Host "[ОШИБКА] Ошибка сокета игрового порта: $($_.Exception.Message)" -ForegroundColor Red
-    $failCount++
-}
-
-# ---------------------------------------------------------
-# 6. Проверка голосового сокета Discord (UDP 50000-65535)
-# ---------------------------------------------------------
-Write-Host ""
-Write-Host "[*] Шаг 6: Проверка обработки Discord Voice UDP (STUN)..."
-try {
-    $udpDiscord = New-Object System.Net.Sockets.UdpClient
-    $udpDiscord.Client.ReceiveTimeout = 2000
-    $fakeStun = [byte[]](0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c)
-    $udpDiscord.Send($fakeStun, $fakeStun.Length, "8.8.8.8", 50001) | Out-Null
-    $udpDiscord.Close()
-    Write-Host "[OK] Discord Voice UDP: Пакеты маршрутизируются корректно." -ForegroundColor Green
-} catch {
-    Write-Host "[ОШИБКА] Ошибка сокета Discord Voice UDP: $($_.Exception.Message)" -ForegroundColor Red
-    $failCount++
-}
-
-# ---------------------------------------------------------
-# 7. Контрольная проверка жизнеспособности dpi_bypass после теста
-# ---------------------------------------------------------
-Write-Host ""
-Write-Host "[*] Шаг 7: Контрольная проверка жизнеспособности процесса..."
+Write-Host "[*] Шаг 4: Проверка процесса после запросов..."
 $procFinal = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
 if (-not $procFinal -or $procFinal.HasExited) {
     Write-Host "[ОШИБКА ВЕРИФИКАЦИИ] Процесс dpi_bypass.exe аварийно завершился во время тестирования!" -ForegroundColor Red
@@ -185,10 +124,7 @@ if (-not $procFinal -or $procFinal.HasExited) {
 # Завершаем фоновый процесс, если он был поднят скриптом
 if ($startedByScript) {
     Write-Host "[*] Остановка фонового процесса dpi_bypass.exe, запущенного скриптом..." -ForegroundColor Cyan
-    Stop-Process -Name "dpi_bypass" -Force -ErrorAction SilentlyContinue
-    if (Get-Process -Name "dpi_bypass" -ErrorAction SilentlyContinue) {
-        Start-Process powershell -Verb RunAs -ArgumentList "-WindowStyle Hidden -Command Stop-Process -Name dpi_bypass -Force" -Wait -ErrorAction SilentlyContinue
-    }
+    if (-not $proc.HasExited) { Stop-Process -InputObject $proc -ErrorAction Stop }
 }
 
 Write-Host ""
@@ -198,7 +134,8 @@ if ($failCount -gt 0) {
     Write-Host "===================================================================" -ForegroundColor Cyan
     exit 1
 } else {
-    Write-Host " [ИТОГ ВЕРИФИКАЦИИ] ВСЕ ПРОВЕРКИ УСПЕШНО ПРОЙДЕНЫ (0 ошибок)" -ForegroundColor Green
+    Write-Host " Все узлы ответили по HTTPS. Ответов с ошибкой HTTP: $httpErrors." -ForegroundColor Cyan
+    Write-Host " Доступность видео, голоса и игровых UDP-серверов не проверялась."
     Write-Host "===================================================================" -ForegroundColor Cyan
     exit 0
 }

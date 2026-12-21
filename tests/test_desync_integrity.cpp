@@ -3,7 +3,10 @@
 #include "ConfigManager.hpp"
 #include "HostlistManager.hpp"
 #include <iostream>
+#undef NDEBUG
 #include <cassert>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 #include <cstring>
 
@@ -50,6 +53,7 @@ static DesyncConfig ToDesyncConfig(const RuntimeConfig& cfg) {
     dcfg.drop_quic = cfg.drop_quic;
     dcfg.discord_voice_fake = cfg.discord_voice_fake;
     dcfg.use_hostlists = cfg.use_hostlists;
+    dcfg.listed_only = cfg.listed_only;
     return dcfg;
 }
 
@@ -142,7 +146,12 @@ int main() {
 
     // 1. Test ConfigManager BuildFilter syntax
     ConfigManager& cfgMgr = ConfigManager::Instance();
-    cfgMgr.Load("config.ini");
+    namespace fs = std::filesystem;
+    auto dir = fs::temp_directory_path() / ("kfdpi-test-" + std::to_string(GetCurrentProcessId()));
+    if (!fs::create_directory(dir)) return 1;
+    auto ini = (dir / "config.ini").string();
+    std::ofstream(ini) << "[General]\n# Sample config\n";
+    assert(cfgMgr.Load(ini));
     std::string filter = cfgMgr.BuildFilter();
     std::cout << "[TEST] BuildFilter output: " << filter << "\n";
 
@@ -156,7 +165,8 @@ int main() {
     std::cout << "[PASS] WinDivertHelperCompileFilter succeeded!\n";
 
     // 2. Test ConfigManager SetPreset persistence
-    cfgMgr.SetPreset("fake_split2", "badseq,autottl", true);
+    assert(cfgMgr.SetPreset("fake_split2", "badseq,autottl", true));
+    assert(cfgMgr.Load(ini));
     RuntimeConfig curCfg = cfgMgr.Get();
     assert(curCfg.strategy == "fake_split2");
     assert(curCfg.fooling == "badseq,autottl");
@@ -343,9 +353,51 @@ int main() {
         std::cout << "[PASS] Discord Voice UDP 19300 -> 6 STUN fakes + real packet verified!\n";
     }
 
-    // Restore default configuration on disk
-    cfgMgr.SetPreset("fake_disorder", "badseq", true);
-    std::cout << "[PASS] Restored default preset (fake_disorder, badseq) in config.ini.\n";
+    assert(cfgMgr.SetListedOnly(true));
+    assert(cfgMgr.Load(ini) && cfgMgr.Get().listed_only);
+    assert(cfgMgr.BuildFilter().find("udp") == std::string::npos);
+    assert(cfgMgr.Get().strategy == "fake_split2");
+    auto& lists = HostlistManager::Instance();
+    assert(!lists.LoadLists(dir.string()));
+    std::ofstream(dir / "list-general-user.txt") << "Example.ORG. # note\n^exact.test\n";
+    std::ofstream(dir / "list-exclude-user.txt") << "private.example.org\n";
+    assert(lists.LoadLists(dir.string()));
+    auto direct = [&](std::string host) {
+        return lists.MatchProfile(host, 443, TransportProtocol::TCP, false, true) == ProfileType::DirectBypass;
+    };
+    assert(direct("") && direct("other.test") && direct("badexample.org"));
+    assert(direct("private.example.org") && direct("exact.test.invalid"));
+    assert(!direct("cdn.example.org") && !direct("exact.test"));
+    auto http = [&](std::string request) {
+        auto packet = CreateSyntheticIpv4TlsPacket(orig_seq, static_cast<uint16_t>(request.size()));
+        std::memcpy(packet.data() + 40, request.data(), request.size());
+        ParsedPacket result;
+        assert(ProtocolParser::Parse(packet.data(), packet.size(), result));
+        return result.hostname;
+    };
+    assert(http("GET / HTTP/1.1\r\nhOsT: CDN.Example.ORG.:80\r\n\r\n") == "cdn.example.org");
+    assert(http("POST / HTTP/1.0\r\n\r\nHost: example.org\r\n").empty());
+    assert(lists.MatchProfile("", 443, TransportProtocol::UDP, false, true) == ProfileType::DirectBypass);
+    assert(cfgMgr.SetPreset("split2", "badseq"));
+    DesyncEngine scoped(ToDesyncConfig(cfgMgr.Get()));
+    std::vector<PacketFragment> output;
+    parsed.hostname = "private.example.org";
+    assert(scoped.Process(ipv4_pkt.data(), ipv4_pkt.size(), addr, parsed, output));
+    assert(output.size() == 1 && output[0].buffer == ipv4_pkt);
+    parsed.hostname = "cdn.example.org";
+    assert(scoped.Process(ipv4_pkt.data(), ipv4_pkt.size(), addr, parsed, output));
+    assert(output.size() == 2 && !output.front().is_fake);
+    assert(cfgMgr.SetListedOnly(false) && cfgMgr.BuildFilter().find("udp") != std::string::npos);
+    for (auto bad : {"strategy = unknown", "target_ports = 443x", "fake_ttl = -1",
+                     "fake_repeats = 21", "listed_only = typo", "split_position = 0"}) {
+        std::ofstream(ini) << bad << "\n";
+        assert(!cfgMgr.Load(ini) && cfgMgr.Get().strategy == "split2");
+    }
+    fs::remove(dir / "list-general-user.txt");
+    fs::remove(dir / "list-exclude-user.txt");
+    fs::remove(ini);
+    fs::remove(dir);
+    std::cout << "[PASS] Selective processing and config persistence.\n";
 
     std::cout << "\n===================================================================\n";
     std::cout << " [ALL TESTS PASSED] 100% genuine packet logic and checksums confirmed!\n";

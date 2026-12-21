@@ -55,6 +55,7 @@ struct DesyncConfig {
     bool drop_quic{true};
     bool discord_voice_fake{true};
     bool use_hostlists{true};
+    bool listed_only{false};
 };
 
 class DesyncEngine {

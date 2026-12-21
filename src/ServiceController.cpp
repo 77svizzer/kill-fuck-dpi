@@ -127,33 +127,6 @@ bool ServiceController::Install(const std::string& name, const std::string& disp
     return true;
 }
 
-void ServiceController::ForceUnloadWinDivertKernelDriver() {
-    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
-    if (!scm) return;
-
-    for (const char* svc_name : { "WinDivert", "WinDivert14", "KillFuckDPI" }) {
-        SC_HANDLE wd = OpenServiceA(scm, svc_name, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE | SERVICE_CHANGE_CONFIG);
-        if (!wd) continue;
-
-        // Для собственной службы KillFuckDPI отключаем автозапуск; WinDivert не переводим в SERVICE_DISABLED,
-        // иначе повторный WinDivertOpen сразу после остановки получит ERROR_SERVICE_DISABLED (1058).
-        if (strcmp(svc_name, "KillFuckDPI") == 0) {
-            ChangeServiceConfigA(wd, SERVICE_NO_CHANGE, SERVICE_DISABLED, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-        }
-
-        SERVICE_STATUS st{};
-        if (ControlService(wd, SERVICE_CONTROL_STOP, &st)) {
-            for (int i = 0; i < 15 && st.dwCurrentState != SERVICE_STOPPED; ++i) {
-                Sleep(100);
-                if (!QueryServiceStatus(wd, &st)) break;
-            }
-        }
-        DeleteService(wd);
-        CloseServiceHandle(wd);
-    }
-    CloseServiceHandle(scm);
-}
-
 bool ServiceController::Uninstall(const std::string& name) {
     SC_HANDLE sc_manager = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
     if (!sc_manager) return false;
@@ -167,8 +140,6 @@ bool ServiceController::Uninstall(const std::string& name) {
     }
     CloseServiceHandle(sc_manager);
 
-    // Принудительно выгружаем драйвер WinDivert из ядра Windows
-    ForceUnloadWinDivertKernelDriver();
     return true;
 }
 
@@ -193,16 +164,11 @@ bool ServiceController::Stop(const std::string& name) {
     if (!sc_manager) return false;
 
     SC_HANDLE service = OpenServiceA(sc_manager, name.c_str(), SERVICE_STOP);
-    if (service) {
-        SERVICE_STATUS status;
-        ControlService(service, SERVICE_CONTROL_STOP, &status);
-        CloseServiceHandle(service);
-    }
+    SERVICE_STATUS status{};
+    bool ok = service && ControlService(service, SERVICE_CONTROL_STOP, &status);
+    if (service) CloseServiceHandle(service);
     CloseServiceHandle(sc_manager);
-
-    // Принудительно выгружаем драйвер WinDivert из ядра Windows
-    ForceUnloadWinDivertKernelDriver();
-    return true;
+    return ok;
 }
 
 int ServiceController::RunAsService(const std::string& name, std::function<void()> worker_func, std::function<void()> stop_func) {
@@ -252,10 +218,6 @@ bool ServiceController::Install(const std::string& name, const std::string& disp
     out.close();
 
     return std::system("systemctl daemon-reload >/dev/null 2>&1") == 0;
-}
-
-void ServiceController::ForceUnloadWinDivertKernelDriver() {
-    LinuxPacketDriver::CleanupFirewall();
 }
 
 bool ServiceController::Uninstall(const std::string& name) {

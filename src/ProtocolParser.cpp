@@ -152,6 +152,7 @@ bool ProtocolParser::ParseTlsSni(const uint8_t* payload, size_t len, ParsedPacke
                             for (char& c : out.hostname) {
                                 if (c >= 'A' && c <= 'Z') c = c + ('a' - 'A');
                             }
+                            if (out.hostname.back() == '.') out.hostname.pop_back();
                             CalculateMidSld(out);
                             return true;
                         }
@@ -169,32 +170,25 @@ bool ProtocolParser::ParseHttpHost(const uint8_t* payload, size_t len, ParsedPac
     if (!payload || len < 10) return false;
     std::string_view data(reinterpret_cast<const char*>(payload), len);
 
-    size_t host_hdr_pos = data.find("\nHost:");
-    size_t prefix_len = 6;
-    if (host_hdr_pos == std::string_view::npos) {
-        host_hdr_pos = data.find("\nhost:");
-    }
-    if (host_hdr_pos == std::string_view::npos) {
-        if (data.rfind("Host:", 0) == 0) {
-            host_hdr_pos = 0;
-            prefix_len = 5;
-        } else if (data.rfind("host:", 0) == 0) {
-            host_hdr_pos = 0;
-            prefix_len = 5;
-        } else {
-            return false;
+    // Match a complete HTTP header, never a Host-like line inside the body.
+    size_t val_start = 0;
+    for (size_t pos = 0; pos < len;) {
+        auto end = data.find('\n', pos);
+        if (end == std::string_view::npos || end == pos || data[pos] == '\r') return false;
+        if (end - pos >= 5 && (data[pos] == 'H' || data[pos] == 'h') &&
+            (data[pos + 1] == 'O' || data[pos + 1] == 'o') &&
+            (data[pos + 2] == 'S' || data[pos + 2] == 's') &&
+            (data[pos + 3] == 'T' || data[pos + 3] == 't') && data[pos + 4] == ':') {
+            val_start = pos + 5;
+            break;
         }
+        pos = end + 1;
     }
-
-    size_t val_start = host_hdr_pos + prefix_len;
-    while (val_start < len && (data[val_start] == ' ' || data[val_start] == '\t')) {
-        val_start++;
-    }
-
-    size_t val_end = val_start;
-    while (val_end < len && data[val_end] != '\r' && data[val_end] != '\n' && data[val_end] != ':') {
-        val_end++;
-    }
+    if (!val_start) return false;
+    while (val_start < len && (data[val_start] == ' ' || data[val_start] == '\t')) ++val_start;
+    auto val_end = data.find_first_of("\r\n: \t", val_start);
+    if (val_end == std::string_view::npos) return false;
+    if (val_end > val_start && data[val_end - 1] == '.') --val_end;
 
     if (val_end > val_start) {
         out.sni_offset = val_start;
@@ -245,8 +239,8 @@ void ProtocolParser::CalculateMidSld(ParsedPacket& out) {
             }
         }
 
-        if (compound_tld && dots.size() >= 3) {
-            sld_start = dots[dots.size() - 3] + 1;
+        if (compound_tld) {
+            sld_start = dots.size() >= 3 ? dots[dots.size() - 3] + 1 : 0;
             sld_end = dots[dots.size() - 2];
         } else {
             sld_start = dots[dots.size() - 2] + 1;

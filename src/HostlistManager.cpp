@@ -25,6 +25,9 @@ void HostlistManager::LoadFile(const std::string& filepath, std::vector<std::str
 
     std::string line;
     while (std::getline(file, line)) {
+        if (line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
+        auto comment = line.find_first_of("#;");
+        if (comment != std::string::npos) line.erase(comment);
         line = trim(line);
         if (line.empty() || line[0] == '#' || line[0] == ';') continue;
 
@@ -66,21 +69,16 @@ bool HostlistManager::LoadLists(const std::string& lists_dir) {
     LoadFile(dir + "list-exclude.txt", list_exclude_);
     LoadFile(dir + "list-exclude-user.txt", list_exclude_);
 
-    loaded_ = true;
-    return true;
+    loaded_ = !list_google_.empty() || !list_general_.empty();
+    return loaded_;
 }
 
 bool HostlistManager::MatchDomain(const std::string& host, const std::string& rule) {
     if (rule.empty() || host.empty()) return false;
 
-    // Поддержка префиксных правил zapret вида ^domain.com
+    // ^domain.com задаёт одно точное имя без поддоменов.
     if (rule[0] == '^') {
-        std::string clean = rule.substr(1);
-        if (host == clean) return true;
-        if (host.length() > clean.length()) {
-            if (host.compare(0, clean.length(), clean) == 0) return true;
-        }
-        return false;
+        return rule.size() > 1 && host == rule.substr(1);
     }
 
     // Точное совпадение
@@ -114,8 +112,12 @@ ProfileType HostlistManager::MatchProfile(
     const std::string& hostname,
     uint16_t dst_port,
     TransportProtocol transport,
-    bool is_discord_voice
+    bool is_discord_voice,
+    bool listed_only
 ) const {
+    if (listed_only && (transport != TransportProtocol::TCP || hostname.empty())) {
+        return ProfileType::DirectBypass;
+    }
     // 1. Голосовой трафик Discord UDP 50000-65535
     if (is_discord_voice || (transport == TransportProtocol::UDP && dst_port >= 50000 && dst_port <= 65535)) {
         return ProfileType::Discord;
@@ -150,6 +152,8 @@ ProfileType HostlistManager::MatchProfile(
             }
             return ProfileType::General;
         }
+
+        if (listed_only) return ProfileType::DirectBypass;
 
         // Прямая проверка доменов Discord
         if (hostname == "discord.com" || hostname == "discord.gg" || hostname == "gateway.discord.gg" ||

@@ -16,6 +16,7 @@ struct RuntimeConfig {
     bool drop_quic{true};                  // Сброс исходящего QUIC на UDP 443
     bool discord_voice_fake{true};         // Обход голосовых каналов Discord UDP 50000-65535
     bool use_hostlists{true};              // Использование списков из папки lists/
+    bool listed_only{false};               // Только TCP с распознанным доменом из списков
     std::string lists_dir{"lists"};        // Путь к папке списков
     std::vector<uint16_t> target_ports{80, 443, 2053, 2083, 2087, 2096, 8443};
     std::string config_file{"config.ini"};
@@ -32,11 +33,13 @@ public:
 
     bool Load(const std::string& path);
     RuntimeConfig Get() const;
-    void SetPreset(const std::string& strategy, const std::string& fooling, bool persist_to_disk = true);
+    bool SetPreset(const std::string& strategy, const std::string& fooling, bool persist_to_disk = true);
+    bool SetListedOnly(bool enabled);
     std::string BuildFilter() const;
 
 private:
     ConfigManager() = default;
+    bool Save(const RuntimeConfig& next, bool scope_only);
     mutable std::mutex mutex_;
     RuntimeConfig config_;
 };

@@ -1,12 +1,11 @@
 #include "GuiManager.hpp"
-#include "ServiceController.hpp"
 #include "ConfigManager.hpp"
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <windowsx.h>
 #include <atomic>
-#include <vector>
-#include <sstream>
+#include <cstdint>
+#include <iterator>
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -19,13 +18,12 @@
 #endif
 
 #define WM_TRAYICON     (WM_USER + 100)
-#define WM_DIVERT_FAILED (WM_USER + 101)
-
 #define ID_BTN_TOGGLE   1001
-#define ID_BTN_SERVICE  1002
+#define ID_BTN_RELOAD   1002
 #define ID_BTN_CONFIG   1003
 #define ID_BTN_VERIFY   1004
-#define ID_COMBO_PRESET 1005
+#define ID_SCOPE        1005
+#define ID_STRATEGY     1010
 
 #define ID_TRAY_RESTORE 2001
 #define ID_TRAY_TOGGLE  2002
@@ -35,31 +33,41 @@
 extern void start_divert_worker();
 extern void stop_divert();
 extern bool is_divert_running();
+extern DWORD divert_error();
+extern std::atomic<uint64_t> g_stat_tls, g_stat_quic, g_stat_discord_voice;
 
 namespace kfdpi {
 
 namespace {
-// Нейтральная современная тёмная палитра (obsidian/slate, без фиолетового и неона)
-constexpr COLORREF COL_BG           = RGB(13, 15, 19);
-constexpr COLORREF COL_HEADER       = RGB(17, 20, 26);
-constexpr COLORREF COL_CARD         = RGB(21, 24, 32);
-constexpr COLORREF COL_TILE         = RGB(26, 30, 40);
-constexpr COLORREF COL_BORDER       = RGB(32, 37, 49);
-constexpr COLORREF COL_BORDER_SOFT  = RGB(42, 48, 63);
+constexpr COLORREF COL_BG = RGB(13, 18, 26);
+constexpr COLORREF COL_HEADER = COL_BG;
+constexpr COLORREF COL_CARD = RGB(23, 31, 43);
+constexpr COLORREF COL_BORDER = RGB(43, 55, 71);
+constexpr COLORREF COL_TEXT_MAIN = RGB(240, 246, 251);
+constexpr COLORREF COL_TEXT_SEC = RGB(165, 182, 201);
+constexpr COLORREF COL_ACCENT = RGB(96, 229, 199);
+constexpr COLORREF COL_SELECTED = RGB(22, 59, 59);
+constexpr COLORREF COL_BTN_RED = RGB(194, 61, 76);
 
-constexpr COLORREF COL_TEXT_MAIN    = RGB(243, 244, 246);
-constexpr COLORREF COL_TEXT_SEC     = RGB(156, 163, 175);
-constexpr COLORREF COL_TEXT_MUTED   = RGB(107, 114, 128);
+struct Strategy {
+    const char* value;
+    const wchar_t* name;
+    const wchar_t* detail;
+};
+constexpr Strategy strategies[] = {
+    {"fake_disorder", L"Fake + Disorder", L"Сначала имитация TLS, затем сегменты в обратном порядке."},
+    {"fake_split2", L"Fake + Split", L"Сначала имитация TLS, затем два сегмента по порядку."},
+    {"disorder", L"Disorder", L"Два сегмента в обратном порядке без имитации TLS."},
+    {"split2", L"Split", L"Два сегмента по порядку без имитации TLS."}
+};
 
-constexpr COLORREF COL_OK           = RGB(46, 158, 91);
-constexpr COLORREF COL_OK_BG        = RGB(18, 38, 27);
-constexpr COLORREF COL_ERR          = RGB(201, 74, 74);
-constexpr COLORREF COL_ERR_BG       = RGB(38, 21, 23);
-
-constexpr COLORREF COL_BTN_RED      = RGB(168, 48, 48);
-constexpr COLORREF COL_BTN_RED_PR   = RGB(140, 38, 38);
-constexpr COLORREF COL_BTN_GRN      = RGB(36, 122, 72);
-constexpr COLORREF COL_BTN_GRN_PR   = RGB(28, 98, 58);
+void Label(HDC dc, HFONT font, COLORREF color, RECT bounds, const wchar_t* text, UINT align = DT_LEFT) {
+    auto old = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    DrawTextW(dc, text, -1, &bounds, align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
 
 void FillRoundRect(HDC hdc, const RECT& rc, int radius, COLORREF fill, COLORREF border) {
     HBRUSH hbr = CreateSolidBrush(fill);
@@ -89,8 +97,6 @@ GuiManager::~GuiManager() {
     if (hfont_body_) DeleteObject(hfont_body_);
     if (hfont_small_) DeleteObject(hfont_small_);
     if (hbr_bg_) DeleteObject(hbr_bg_);
-    if (hbr_card_) DeleteObject(hbr_card_);
-    if (hpen_border_) DeleteObject(hpen_border_);
 }
 
 int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
@@ -100,9 +106,6 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
     const wchar_t CLASS_NAME[] = L"KillFuckDpiGuiWindow";
 
     hbr_bg_      = CreateSolidBrush(COL_BG);
-    hbr_card_    = CreateSolidBrush(COL_CARD);
-    hpen_border_ = CreatePen(PS_SOLID, 1, COL_BORDER);
-
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(WNDCLASSEXW);
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -124,7 +127,7 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
         WS_EX_APPWINDOW,
         CLASS_NAME,
         L"KILL F#CK DPI",
-        WS_POPUP | WS_VISIBLE | WS_MINIMIZEBOX | WS_SYSMENU,
+        WS_POPUP | WS_CLIPCHILDREN | WS_MINIMIZEBOX | WS_SYSMENU,
         x, y, kWinWidth, kWinHeight,
         NULL, NULL, hInstance, this
     );
@@ -141,81 +144,43 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
     HRGN hRgn = CreateRoundRectRgn(0, 0, kWinWidth + 1, kWinHeight + 1, 14, 14);
     SetWindowRgn(hwnd_main_, hRgn, TRUE);
 
-    // Чистая типографика Segoe UI
-    hfont_header_ = CreateFontW(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    hfont_title_  = CreateFontW(20, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    hfont_sub_    = CreateFontW(12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    hfont_bold_   = CreateFontW(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    hfont_body_   = CreateFontW(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    hfont_small_  = CreateFontW(11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    auto font = [](int size, int weight) {
+        return CreateFontW(-size, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    };
+    hfont_header_ = font(15, FW_BOLD);
+    hfont_title_ = font(26, FW_SEMIBOLD);
+    hfont_sub_ = font(20, FW_SEMIBOLD);
+    hfont_bold_ = font(15, FW_SEMIBOLD);
+    hfont_body_ = font(14, FW_NORMAL);
+    hfont_small_ = font(13, FW_NORMAL);
 
-    // Выбор стратегии
-    hwnd_combo_preset_ = CreateWindowExW(
-        0, L"COMBOBOX", L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        24, 196, kWinWidth - 48, 160,
-        hwnd_main_, (HMENU)ID_COMBO_PRESET, hInstance, NULL
-    );
-    SendMessageW(hwnd_combo_preset_, WM_SETFONT, (WPARAM)hfont_body_, TRUE);
-    SendMessageW(hwnd_combo_preset_, CB_ADDSTRING, 0, (LPARAM)L"Fake + Multidisorder (1, midsld) + BadSeq - Рекомендуется");
-    SendMessageW(hwnd_combo_preset_, CB_ADDSTRING, 0, (LPARAM)L"Fake + Split2 + BadSeq - Совместимый режим");
-    SendMessageW(hwnd_combo_preset_, CB_ADDSTRING, 0, (LPARAM)L"Disorder (Reverse Split 2b) - без фейков");
-
-    int initial_preset = 0;
-    const auto current_cfg = ConfigManager::Instance().Get();
-    if (current_cfg.strategy == "fake_split2") {
-        initial_preset = 1;
-    } else if (current_cfg.strategy == "disorder") {
-        initial_preset = 2;
-    }
-    SendMessageW(hwnd_combo_preset_, CB_SETCURSEL, initial_preset, 0);
-
-    // Главная кнопка
-    hwnd_btn_toggle_ = CreateWindowExW(
-        0, L"BUTTON", L"Остановить обход DPI",
-        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-        24, 240, kWinWidth - 48, 44,
-        hwnd_main_, (HMENU)ID_BTN_TOGGLE, hInstance, NULL
-    );
-
-    // Три вспомогательные кнопки
-    int btn_w = (kWinWidth - 48 - 20) / 3; // 164px
-    hwnd_btn_verify_ = CreateWindowExW(
-        0, L"BUTTON", L"Проверить сеть",
-        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-        24, 296, btn_w, 38,
-        hwnd_main_, (HMENU)ID_BTN_VERIFY, hInstance, NULL
-    );
-
-    hwnd_btn_service_ = CreateWindowExW(
-        0, L"BUTTON", L"Сброс драйвера",
-        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-        24 + btn_w + 10, 296, btn_w, 38,
-        hwnd_main_, (HMENU)ID_BTN_SERVICE, hInstance, NULL
-    );
-
-    hwnd_btn_config_ = CreateWindowExW(
-        0, L"BUTTON", L"Настройки (config)",
-        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-        24 + (btn_w + 10) * 2, 296, btn_w, 38,
-        hwnd_main_, (HMENU)ID_BTN_CONFIG, hInstance, NULL
-    );
+    auto button = [&](int id, const wchar_t* caption, int x, int y, int w, int h) {
+        return CreateWindowExW(0, L"BUTTON", caption, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+            x, y, w, h, hwnd_main_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInstance, NULL);
+    };
+    hwnd_btn_toggle_ = button(ID_BTN_TOGGLE, L"Запустить", 404, 84, 150, 44);
+    for (int i = 0; i < static_cast<int>(std::size(strategies)); ++i)
+        button(ID_STRATEGY + i, strategies[i].name, 24 + i * 140, 280, 132, 44);
+    button(ID_SCOPE, L"Только по спискам", 24, 368, 552, 68);
+    button(ID_BTN_CONFIG, L"Настройки", 24, 456, 176, 40);
+    button(ID_BTN_RELOAD, L"Применить из файла", 212, 456, 176, 40);
+    button(ID_BTN_VERIFY, L"Проверить сеть", 400, 456, 176, 40);
 
     CreateTrayIcon(hwnd_main_);
+    SetTimer(hwnd_main_, 1, 500, NULL);
+    Toggle();
     ShowWindow(hwnd_main_, nCmdShow);
     UpdateWindow(hwnd_main_);
-
-    // Автоматический старт обхода при запуске приложения
-    start_divert_worker();
-    SetBypassState(true);
-
+    SendMessageW(hwnd_main_, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
+    SetFocus(hwnd_btn_toggle_);
     MSG msg = {};
-    while (GetMessageW(&msg, NULL, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageW(hwnd_main_, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
-
-    RemoveTrayIcon();
     return 0;
 }
 
@@ -227,7 +192,7 @@ void GuiManager::CreateTrayIcon(HWND hWnd) {
     nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid_.uCallbackMessage = WM_TRAYICON;
     nid_.hIcon = LoadIconW(NULL, IDI_SHIELD);
-    wcsncpy_s(nid_.szTip, sizeof(nid_.szTip) / sizeof(WCHAR), L"KILL F#CK DPI - Активен", _TRUNCATE);
+    wcsncpy_s(nid_.szTip, sizeof(nid_.szTip) / sizeof(WCHAR), L"KILL F#CK DPI", _TRUNCATE);
     Shell_NotifyIconW(NIM_ADD, &nid_);
 }
 
@@ -238,22 +203,57 @@ void GuiManager::RemoveTrayIcon() {
     }
 }
 
-void GuiManager::UpdateStatusText() {
-    if (nid_.cbSize) {
-        wcsncpy_s(nid_.szTip, sizeof(nid_.szTip) / sizeof(WCHAR),
-            bypass_active_ ? L"KILL F#CK DPI - Активен" : L"KILL F#CK DPI - Остановлен",
-            _TRUNCATE);
-        nid_.uFlags = NIF_TIP;
-        Shell_NotifyIconW(NIM_MODIFY, &nid_);
-    }
-    if (hwnd_main_) {
-        InvalidateRect(hwnd_main_, NULL, FALSE);
+void GuiManager::SetState(State state, DWORD error) {
+    state_ = state;
+    error_ = error;
+    if (state == State::Running) started_ = GetTickCount64();
+    const wchar_t* text = state == State::Running ? L"Активен" :
+        state == State::Starting ? L"Запуск" : state == State::Failed ? L"Ошибка" : L"Остановлен";
+    swprintf_s(nid_.szTip, L"KILL F#CK DPI • %s", text);
+    nid_.uFlags = NIF_TIP;
+    Shell_NotifyIconW(NIM_MODIFY, &nid_);
+    SetWindowTextW(hwnd_btn_toggle_, Busy() ? L"Остановить" : L"Запустить");
+    RedrawWindow(hwnd_main_, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+void GuiManager::Toggle() {
+    if (Busy()) {
+        stop_divert();
+        SetState(State::Stopped);
+    } else {
+        if (!ConfigManager::Instance().Load("config.ini")) {
+            SetState(State::Failed, ERROR_BAD_CONFIGURATION);
+            return;
+        }
+        start_divert_worker();
+        SetState(State::Starting);
     }
 }
 
-void GuiManager::SetBypassState(bool active) {
-    bypass_active_ = active;
-    UpdateStatusText();
+void GuiManager::Apply(int command) {
+    auto& manager = ConfigManager::Instance();
+    const auto current = manager.Get();
+    bool ok = false;
+    if (command == ID_BTN_RELOAD) {
+        ok = manager.Load("config.ini");
+    } else if (command == ID_SCOPE) {
+        ok = manager.SetListedOnly(!current.listed_only);
+    } else {
+        const auto& strategy = strategies[command - ID_STRATEGY];
+        if (current.strategy == strategy.value) return;
+        ok = manager.SetPreset(strategy.value, current.fooling);
+    }
+    if (!ok) {
+        MessageBoxW(hwnd_main_, L"Проверьте содержимое config.ini и права доступа к папке приложения.",
+            L"Не удалось применить настройки", MB_ICONWARNING);
+        return;
+    }
+    if (Busy()) {
+        start_divert_worker();
+        SetState(State::Starting);
+    } else {
+        SetState(State::Stopped);
+    }
 }
 
 void GuiManager::ShowContextMenu(HWND hWnd) {
@@ -261,7 +261,7 @@ void GuiManager::ShowContextMenu(HWND hWnd) {
     GetCursorPos(&pt);
     HMENU hMenu = CreatePopupMenu();
     InsertMenuW(hMenu, 0, MF_BYPOSITION | MF_STRING, ID_TRAY_RESTORE, L"Открыть панель");
-    InsertMenuW(hMenu, 1, MF_BYPOSITION | MF_STRING, ID_TRAY_TOGGLE, bypass_active_ ? L"Остановить обход" : L"Запустить обход");
+    InsertMenuW(hMenu, 1, MF_BYPOSITION | MF_STRING, ID_TRAY_TOGGLE, Busy() ? L"Остановить обход" : L"Запустить обход");
     InsertMenuW(hMenu, 2, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
     InsertMenuW(hMenu, 3, MF_BYPOSITION | MF_STRING, ID_TRAY_EXIT, L"Выход");
 
@@ -271,44 +271,51 @@ void GuiManager::ShowContextMenu(HWND hWnd) {
     DestroyMenu(hMenu);
 }
 
-void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT pDIS, const wchar_t* text, bool is_primary, bool is_danger) {
-    HDC hdc = pDIS->hDC;
-    RECT rc = pDIS->rcItem;
-    bool is_pressed = (pDIS->itemState & ODS_SELECTED) != 0;
-
-    COLORREF bg_color;
-    COLORREF text_color = COL_TEXT_MAIN;
-    COLORREF border_color;
-
-    if (is_primary) {
-        if (bypass_active_) {
-            bg_color = is_pressed ? COL_BTN_RED_PR : COL_BTN_RED;
-            border_color = RGB(192, 68, 68);
-        } else {
-            bg_color = is_pressed ? COL_BTN_GRN_PR : COL_BTN_GRN;
-            border_color = RGB(52, 152, 92);
-        }
-    } else if (is_danger) {
-        bg_color = is_pressed ? RGB(42, 26, 29) : RGB(31, 22, 25);
-        border_color = RGB(68, 42, 46);
-        text_color = RGB(229, 178, 178);
-    } else {
-        bg_color = is_pressed ? RGB(34, 39, 51) : COL_TILE;
-        border_color = COL_BORDER_SOFT;
-        text_color = RGB(214, 219, 228);
+void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
+    auto dc = item->hDC;
+    RECT rc = item->rcItem;
+    const auto id = item->CtlID;
+    const auto cfg = ConfigManager::Instance().Get();
+    const bool primary = id == ID_BTN_TOGGLE;
+    const bool strategy = id >= ID_STRATEGY && id < ID_STRATEGY + std::size(strategies);
+    const bool selected = strategy && cfg.strategy == strategies[id - ID_STRATEGY].value;
+    const bool pressed = (item->itemState & ODS_SELECTED) != 0;
+    COLORREF fill = selected ? COL_SELECTED : COL_CARD;
+    COLORREF border = selected ? COL_ACCENT : COL_BORDER;
+    COLORREF ink = selected ? COL_ACCENT : COL_TEXT_MAIN;
+    if (primary) {
+        fill = border = Busy() ? RGB(45, 59, 75) : COL_ACCENT;
+        ink = Busy() ? COL_TEXT_MAIN : COL_BG;
     }
-
-    // Заливаем фон родителя под углами кнопки, чтобы не было белых артефактов
-    HBRUSH hbr_parent = CreateSolidBrush(COL_BG);
-    FillRect(hdc, &rc, hbr_parent);
-    DeleteObject(hbr_parent);
-
-    FillRoundRect(hdc, rc, 8, bg_color, border_color);
-
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, text_color);
-    SelectObject(hdc, is_primary ? hfont_bold_ : hfont_body_);
-    DrawTextW(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (pressed) {
+        fill = RGB(43, 82, 86);
+        ink = COL_TEXT_MAIN;
+    }
+    if (primary) {
+        HBRUSH bg = CreateSolidBrush(COL_CARD);
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg);
+    } else FillRect(dc, &rc, hbr_bg_);
+    FillRoundRect(dc, rc, 16, fill, border);
+    wchar_t caption[90]{};
+    GetWindowTextW(item->hwndItem, caption, 90);
+    if (id == ID_SCOPE) {
+        Label(dc, hfont_bold_, COL_TEXT_MAIN, {18, 8, 460, 33}, caption);
+        Label(dc, hfont_small_, COL_TEXT_SEC, {18, 32, 470, 56}, cfg.listed_only ?
+            L"Только TCP для доменов из списков. UDP идёт напрямую." :
+            L"Обработка по config.ini, включая сайты вне списков.");
+        const int x = cfg.listed_only ? 509 : 489;
+        auto track = cfg.listed_only ? COL_ACCENT : RGB(74, 88, 106);
+        FillRoundRect(dc, {486, 22, 532, 47}, 25, track, track);
+        FillRoundRect(dc, {x, 25, x + 20, 44}, 19, COL_BG, COL_BG);
+    } else {
+        Label(dc, primary ? hfont_bold_ : hfont_body_, ink, rc, caption, DT_CENTER);
+    }
+    if ((item->itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS &&
+        !(SendMessageW(hwnd_main_, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+        InflateRect(&rc, -5, -5);
+        DrawFocusRect(dc, &rc);
+    }
 }
 
 void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
@@ -345,20 +352,12 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
     SelectObject(mem_dc, old_pen);
     DeleteObject(hpen_line);
 
-    // Акцентная метка-индикатор слева в шапке
-    RECT rc_mark = { 20, 15, 24, 29 };
-    HBRUSH hbr_mark = CreateSolidBrush(bypass_active_ ? COL_OK : COL_ERR);
-    FillRect(mem_dc, &rc_mark, hbr_mark);
-    DeleteObject(hbr_mark);
-
-    SetBkMode(mem_dc, TRANSPARENT);
-    SetTextColor(mem_dc, COL_TEXT_MAIN);
-    HFONT old_font = (HFONT)SelectObject(mem_dc, hfont_header_);
-    TextOutW(mem_dc, 32, 14, L"KILL F#CK DPI", 13);
-
-    SetTextColor(mem_dc, COL_TEXT_MUTED);
-    SelectObject(mem_dc, hfont_small_);
-    TextOutW(mem_dc, 142, 16, L"C++17  /  WinDivert 2.2", 23);
+    for (int i = 0; i < 3; ++i) {
+        int x = 24 + 6 * i;
+        FillRoundRect(mem_dc, {x, 22 - i * 4, x + 4, 30}, 4, COL_ACCENT, COL_ACCENT);
+    }
+    Label(mem_dc, hfont_header_, COL_TEXT_MAIN, {50, 0, 192, 44}, L"KILL F#CK DPI");
+    Label(mem_dc, hfont_small_, COL_TEXT_SEC, {182, 0, 450, 44}, L"WinDivert");
 
     // Кнопка Свернуть [-]
     RECT rc_min = { width - kBtnWinWidth * 2, 1, width - kBtnWinWidth, kHeaderHeight };
@@ -394,51 +393,53 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
     SelectObject(mem_dc, old_pen);
     DeleteObject(hpen_cls);
 
-    // 3. Карточка статуса (24, 60, width - 24, 158)
-    RECT rc_status = { 24, 60, width - 24, 158 };
-    FillRoundRect(mem_dc, rc_status, 10, COL_CARD, COL_BORDER);
+    const auto cfg = ConfigManager::Instance().Get();
+    FillRoundRect(mem_dc, {24, 62, 576, 224}, 26, COL_CARD, COL_BORDER);
+    const bool running = state_ == State::Running;
+    auto accent = running ? COL_ACCENT : state_ == State::Failed ? RGB(255, 139, 131) :
+        state_ == State::Starting ? RGB(255, 203, 117) : COL_TEXT_SEC;
+    auto title = running ? L"Обход активен" : state_ == State::Starting ? L"Запуск…" :
+        state_ == State::Failed ? L"Ошибка обхода" : L"Обход остановлен";
+    FillRoundRect(mem_dc, {46, 94, 58, 106}, 12, accent, accent);
+    Label(mem_dc, hfont_title_, COL_TEXT_MAIN, {70, 76, 400, 119}, title);
 
-    // Пилюля статуса (слева вверху карточки)
-    RECT rc_pill = { 40, 74, 166, 98 };
-    FillRoundRect(mem_dc, rc_pill, 12,
-        bypass_active_ ? COL_OK_BG : COL_ERR_BG,
-        bypass_active_ ? RGB(36, 92, 58) : RGB(96, 40, 42));
+    wchar_t detail[120]{};
+    if (running) {
+        const auto secs = (GetTickCount64() - started_) / 1000;
+        swprintf_s(detail, L"Время работы   %02llu:%02llu:%02llu", secs / 3600, secs / 60 % 60, secs % 60);
+    } else if (state_ == State::Starting) {
+        wcscpy_s(detail, L"Открываем WinDivert…");
+    } else if (state_ == State::Stopped) {
+        wcscpy_s(detail, L"Перехват трафика выключен");
+    } else {
+        auto hint = error_ == ERROR_NO_DATA ? L"В списках нет доменов" :
+            error_ == ERROR_BAD_CONFIGURATION ? L"Проверьте config.ini" :
+            error_ == ERROR_ACCESS_DENIED ? L"Нужны права администратора" :
+            error_ == ERROR_FILE_NOT_FOUND ? L"Проверьте файлы WinDivert" :
+            error_ == ERROR_INVALID_PARAMETER ? L"Проверьте target_ports" : L"Ошибка WinDivert";
+        swprintf_s(detail, L"%s  ·  Код %lu", hint, error_);
+    }
+    Label(mem_dc, hfont_body_, state_ == State::Failed ? accent : COL_TEXT_SEC,
+          {46, 116, 399, 140}, detail);
+    FillRoundRect(mem_dc, {46, 151, 554, 152}, 1, COL_BORDER, COL_BORDER);
 
-    HBRUSH hbr_dot = CreateSolidBrush(bypass_active_ ? COL_OK : COL_ERR);
-    HPEN hpen_dot = CreatePen(PS_SOLID, 1, bypass_active_ ? COL_OK : COL_ERR);
-    HGDIOBJ dot_old_br = SelectObject(mem_dc, hbr_dot);
-    HGDIOBJ dot_old_pen = SelectObject(mem_dc, hpen_dot);
-    Ellipse(mem_dc, 50, 82, 58, 90);
-    SelectObject(mem_dc, dot_old_br);
-    SelectObject(mem_dc, dot_old_pen);
-    DeleteObject(hbr_dot);
-    DeleteObject(hpen_dot);
+    auto metric = [&](int x, const wchar_t* name, uint64_t count) {
+        Label(mem_dc, hfont_small_, COL_TEXT_SEC, {x, 158, x + 155, 181}, name);
+        Label(mem_dc, hfont_sub_, COL_TEXT_MAIN, {x, 179, x + 155, 209}, std::to_wstring(count).c_str());
+    };
+    metric(46, L"Разделено ClientHello", g_stat_tls.load());
+    metric(220, L"Отклонено UDP 443", g_stat_quic.load());
+    metric(394, L"UDP на портах связи", g_stat_discord_voice.load());
 
-    SetTextColor(mem_dc, bypass_active_ ? RGB(92, 208, 138) : RGB(224, 114, 114));
-    SelectObject(mem_dc, hfont_sub_);
-    TextOutW(mem_dc, 64, 79, bypass_active_ ? L"ОБХОД АКТИВЕН" : L"ОСТАНОВЛЕН", bypass_active_ ? 13 : 10);
-
-    SetTextColor(mem_dc, COL_TEXT_MAIN);
-    SelectObject(mem_dc, hfont_bold_);
-    TextOutW(mem_dc, 180, 78, L"Десинхронизация ТСПУ и защита соединений", 41);
-
-    SetTextColor(mem_dc, COL_TEXT_SEC);
-    SelectObject(mem_dc, hfont_body_);
-    TextOutW(mem_dc, 40, 110, L"YouTube 4K  •  Discord Voice & Media  •  Заблокированные домены", 63);
-    SetTextColor(mem_dc, COL_TEXT_MUTED);
-    TextOutW(mem_dc, 40, 130, L"Игровые порты CS2 / FACEIT / Xplay (27000-27100): прямой пропуск 0 ms", 69);
-
-    // 4. Подпись над селектором стратегии
-    SetTextColor(mem_dc, COL_TEXT_MUTED);
-    SelectObject(mem_dc, hfont_small_);
-    TextOutW(mem_dc, 24, 178, L"СТРАТЕГИЯ ДЕСИНХРОНИЗАЦИИ", 25);
-
-    // 5. Нижний колонтитул
-    SetTextColor(mem_dc, COL_TEXT_MUTED);
-    SelectObject(mem_dc, hfont_small_);
-    TextOutW(mem_dc, 24, 350, L"При закрытии окна драйвер WinDivert автоматически выгружается из ядра.", 70);
-
-    SelectObject(mem_dc, old_font);
+    Label(mem_dc, hfont_bold_, COL_TEXT_MAIN, {24, 238, 210, 270}, L"Стратегия TCP");
+    const auto info = L"Разделение: " + std::wstring(cfg.split_position.begin(), cfg.split_position.end());
+    Label(mem_dc, hfont_small_, COL_TEXT_SEC, {220, 238, 576, 270}, info.c_str(), DT_RIGHT);
+    for (const auto& strategy : strategies) {
+        if (cfg.strategy == strategy.value)
+            Label(mem_dc, hfont_body_, COL_TEXT_SEC, {25, 328, 576, 358}, strategy.detail);
+    }
+    Label(mem_dc, hfont_small_, COL_TEXT_SEC, {24, 500, 576, 536},
+          L"Свернуть — оставить в трее. Закрыть — остановить обход.", DT_CENTER);
 
     BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
 
@@ -496,7 +497,7 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
             int y = GET_Y_LPARAM(lParam);
             int hit = HitTestCaptionButton(x, y, kWinWidth, kHeaderHeight, kBtnWinWidth);
             if (hit == 1) {
-                ShowWindow(hWnd, SW_MINIMIZE);
+                ShowWindow(hWnd, SW_HIDE);
                 return 0;
             }
             if (hit == 2) {
@@ -515,6 +516,10 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
         case WM_ERASEBKGND:
             return 1;
 
+        case WM_PRINTCLIENT:
+            gui.PaintWindow(hWnd, reinterpret_cast<HDC>(wParam), kWinWidth, kWinHeight);
+            return 0;
+
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hWnd, &ps);
@@ -523,77 +528,43 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
             return 0;
         }
 
-        case WM_DRAWITEM: {
-            LPDRAWITEMSTRUCT pDIS = (LPDRAWITEMSTRUCT)lParam;
-            if (pDIS->CtlID == ID_BTN_TOGGLE) {
-                gui.DrawOwnerButton(pDIS, gui.bypass_active_ ? L"Остановить обход DPI" : L"Включить обход DPI", true);
-                return TRUE;
-            } else if (pDIS->CtlID == ID_BTN_VERIFY) {
-                gui.DrawOwnerButton(pDIS, L"Проверить сеть", false);
-                return TRUE;
-            } else if (pDIS->CtlID == ID_BTN_SERVICE) {
-                gui.DrawOwnerButton(pDIS, L"Сброс драйвера", false, true);
-                return TRUE;
-            } else if (pDIS->CtlID == ID_BTN_CONFIG) {
-                gui.DrawOwnerButton(pDIS, L"Настройки (config)", false);
-                return TRUE;
+        case WM_TIMER:
+            if (gui.Busy()) {
+                if (auto error = divert_error()) {
+                    gui.SetState(State::Failed, error);
+                } else if (is_divert_running() && gui.state_ == State::Starting) {
+                    gui.SetState(State::Running);
+                } else if (IsWindowVisible(hWnd)) {
+                    RECT card{24, 62, 576, 224};
+                    InvalidateRect(hWnd, &card, FALSE);
+                }
             }
-            break;
-        }
+            return 0;
+
+        case WM_DRAWITEM:
+            gui.DrawOwnerButton(reinterpret_cast<LPDRAWITEMSTRUCT>(lParam));
+            return TRUE;
 
         case WM_COMMAND: {
-            int wmId = LOWORD(wParam);
-            int code = HIWORD(wParam);
-
-            if (wmId == ID_COMBO_PRESET && code == CBN_SELCHANGE) {
-                int sel = (int)SendMessageW(gui.hwnd_combo_preset_, CB_GETCURSEL, 0, 0);
-                std::string strat = "fake_disorder";
-                std::string fooling = "badseq";
-                if (sel == 0) {
-                    strat = "fake_disorder";
-                    fooling = "badseq";
-                } else if (sel == 1) {
-                    strat = "fake_split2";
-                    fooling = "badseq";
-                } else if (sel == 2) {
-                    strat = "disorder";
-                    fooling = "badseq";
-                }
-
-                kfdpi::ConfigManager::Instance().SetPreset(strat, fooling);
-
-                if (gui.bypass_active_) {
-                    stop_divert();
-                    start_divert_worker();
-                    gui.SetBypassState(true);
-                }
-            } else if (wmId == ID_BTN_TOGGLE || wmId == ID_TRAY_TOGGLE) {
-                if (gui.bypass_active_) {
-                    stop_divert();
-                    gui.SetBypassState(false);
-                } else {
-                    start_divert_worker();
-                    gui.SetBypassState(true);
-                }
-                InvalidateRect(gui.hwnd_btn_toggle_, NULL, TRUE);
-            } else if (wmId == ID_BTN_VERIFY) {
-                ShellExecuteW(NULL, L"open", L"powershell.exe", L"-NoProfile -ExecutionPolicy Bypass -File verify.ps1", NULL, SW_NORMAL);
-            } else if (wmId == ID_BTN_SERVICE) {
-                stop_divert();
-                ServiceController::ForceUnloadWinDivertKernelDriver();
-                gui.SetBypassState(false);
-                InvalidateRect(gui.hwnd_btn_toggle_, NULL, TRUE);
-                MessageBoxW(hWnd, L"Драйвер WinDivert успешно выгружен из ядра Windows.\nСетевой стек работает в штатном режиме.", L"Сброс выполнен", MB_OK | MB_ICONINFORMATION);
-            } else if (wmId == ID_BTN_CONFIG) {
-                ShellExecuteW(NULL, L"open", L"notepad.exe", L"config.ini", NULL, SW_NORMAL);
-            } else if (wmId == ID_TRAY_RESTORE) {
-                ShowWindow(hWnd, SW_SHOW);
+            const int id = LOWORD(wParam);
+            if (id == ID_BTN_RELOAD || id == ID_SCOPE ||
+                (id >= ID_STRATEGY && id < ID_STRATEGY + static_cast<int>(std::size(strategies)))) {
+                gui.Apply(id);
+            } else if (id == ID_BTN_TOGGLE || id == ID_TRAY_TOGGLE) {
+                gui.Toggle();
+            } else if (id == ID_BTN_VERIFY || id == ID_BTN_CONFIG) {
+                const bool verify = id == ID_BTN_VERIFY;
+                auto result = ShellExecuteW(hWnd, L"open", verify ? L"powershell.exe" : L"notepad.exe",
+                    verify ? L"-NoProfile -NoExit -ExecutionPolicy Bypass -File .\\verify.ps1" : L"config.ini", NULL, SW_NORMAL);
+                if (reinterpret_cast<INT_PTR>(result) <= 32)
+                    MessageBoxW(hWnd, L"Не удалось открыть файл.", L"KILL F#CK DPI", MB_ICONWARNING);
+            } else if (id == ID_TRAY_RESTORE) {
                 ShowWindow(hWnd, SW_RESTORE);
                 SetForegroundWindow(hWnd);
-            } else if (wmId == ID_TRAY_EXIT) {
+            } else if (id == ID_TRAY_EXIT) {
                 PostMessageW(hWnd, WM_CLOSE, 0, 0);
             }
-            break;
+            return 0;
         }
 
         case WM_TRAYICON:
@@ -606,48 +577,20 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
             }
             break;
 
-        case WM_DIVERT_FAILED: {
-            DWORD err = static_cast<DWORD>(wParam);
-            gui.SetBypassState(false);
-            InvalidateRect(gui.hwnd_btn_toggle_, NULL, TRUE);
-
-            const bool is_admin = ServiceController::IsAdmin();
-            wchar_t sys_err[256] = L"";
-            FormatMessageW(
-                FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-                NULL, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-                sys_err, 255, NULL
-            );
-
-            const wchar_t* hint = nullptr;
-            if (!is_admin) {
-                hint = L"Запустите программу от имени администратора.";
-            } else if (err == ERROR_FILE_NOT_FOUND) {
-                hint = L"Не найдены WinDivert.dll или WinDivert64.sys рядом с dpi_bypass.exe.";
-            } else if (err == 433) {
-                hint = L"Драйвер WinDivert уже занят другим процессом (например, zapret / winws.exe).\nЗакройте сторонний обход DPI, нажмите \"Сброс драйвера\" и включите снова.";
-            } else if (err == 577 || err == 654 || err == 1275) {
-                hint = L"Драйвер WinDivert заблокирован антивирусом, целостностью памяти (HVCI) или старой версией.\nНажмите \"Сброс драйвера\" и попробуйте снова.";
-            } else if (err == ERROR_SERVICE_DISABLED || err == ERROR_SERVICE_MARKED_FOR_DELETE || err == ERROR_SERVICE_ALREADY_RUNNING) {
-                hint = L"Служба WinDivert занята или не завершила выгрузку.\nНажмите \"Сброс драйвера\" и включите обход повторно.";
-            } else if (err == ERROR_INVALID_PARAMETER) {
-                hint = L"Фильтр WinDivert не принят: проверьте target_ports в config.ini.";
-            } else {
-                hint = L"Права администратора есть, но Windows/антивирус заблокировал запуск WinDivert64.sys.\nПроверьте антивирус (Windows Defender) и нажмите \"Сброс драйвера\".";
+        case WM_SYSCOMMAND:
+            if ((wParam & 0xFFF0) == SC_MINIMIZE) {
+                ShowWindow(hWnd, SW_HIDE);
+                return 0;
             }
-
-            wchar_t msg[768];
-            swprintf_s(msg, L"Не удалось запустить WinDivert (код %lu: %s)\n\n%s", err, sys_err, hint);
-            MessageBoxW(hWnd, msg, L"Обход DPI не запущен", MB_OK | MB_ICONERROR);
-            break;
-        }
+            return DefWindowProcW(hWnd, message, wParam, lParam);
 
         case WM_CLOSE:
-            stop_divert();
             DestroyWindow(hWnd);
             return 0;
 
         case WM_DESTROY:
+            KillTimer(hWnd, 1);
+            gui.RemoveTrayIcon();
             stop_divert();
             PostQuitMessage(0);
             return 0;

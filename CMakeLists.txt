@@ -27,6 +27,21 @@ if (WIN32)
         ${CORE_SOURCES}
         src/GuiManager.cpp
     )
+    target_compile_definitions(dpi_bypass PRIVATE UNICODE _UNICODE)
+    include(CTest)
+    if(BUILD_TESTING)
+        add_executable(packet_tests tests/test_desync_integrity.cpp
+            src/ConfigManager.cpp src/HostlistManager.cpp src/ProtocolParser.cpp src/DesyncEngine.cpp)
+        target_link_libraries(packet_tests PRIVATE WinDivert ws2_32)
+        add_executable(gui_tests tests/test_gui.cpp src/GuiManager.cpp src/ConfigManager.cpp)
+        target_compile_definitions(gui_tests PRIVATE UNICODE _UNICODE)
+        target_link_libraries(gui_tests PRIVATE comctl32 dwmapi shell32 user32 gdi32)
+        add_test(NAME gui COMMAND gui_tests)
+        add_custom_command(TARGET packet_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/WinDivert.dll"
+                "$<TARGET_FILE_DIR:packet_tests>")
+        add_test(NAME packets COMMAND packet_tests)
+    endif()
     target_link_libraries(dpi_bypass PRIVATE
         WinDivert
         ws2_32
@@ -43,6 +58,9 @@ if (WIN32)
             "$<TARGET_FILE_DIR:dpi_bypass>"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/WinDivert64.sys"
+            "$<TARGET_FILE_DIR:dpi_bypass>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/verify.ps1"
             "$<TARGET_FILE_DIR:dpi_bypass>"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/config.ini"
@@ -63,3 +81,7 @@ else()
         COMMENT "Копирование конфигурации в папку вывода"
     )
 endif()
+
+add_custom_command(TARGET dpi_bypass POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/lists" "$<TARGET_FILE_DIR:dpi_bypass>/lists")

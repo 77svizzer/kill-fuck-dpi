@@ -24,9 +24,6 @@ if %errorlevel% neq 0 (
     exit /b
 )
 
-:: Предварительная автоочистка от зависших служб
-call :CLEAN_SERVICES_SILENT
-
 :MENU
 cls
 echo ===================================================================
@@ -34,13 +31,12 @@ echo             KILL F#CK DPI - Автономный C++ обход ТСПУ
 echo ===================================================================
 echo   YouTube 4K  *  Discord  *  CS2 / FACEIT / Xplay  *  Без winws и zapret
 echo -------------------------------------------------------------------
-echo   [!] Автозапуск при старте ПК полностью отключен.
-echo   [!] При закрытии драйвер WinDivert мгновенно выгружается из ядра.
+echo   При выходе из приложения перехват трафика прекращается.
 echo ===================================================================
 echo.
 echo   [1] Запустить обход DPI (Удобный GUI и значок в трее)
 echo   [2] Запустить в консольном окне (для наглядной проверки пакетов)
-echo   [3] Полная очистка и восстановление сети (Сброс WinDivert)
+echo   [3] Остановить службу KillFuckDPI
 echo   [4] Открыть файл настроек (config.ini)
 echo   [5] Проверить доступность (YouTube, Discord, CS2/FACEIT/Xplay)
 echo.
@@ -80,15 +76,6 @@ if not exist "WinDivert64.sys" (
 )
 goto :eof
 
-:CLEAN_SERVICES_SILENT
-sc.exe stop KillFuckDPI >nul 2>&1
-sc.exe delete KillFuckDPI >nul 2>&1
-sc.exe stop WinDivert >nul 2>&1
-sc.exe delete WinDivert >nul 2>&1
-sc.exe stop WinDivert14 >nul 2>&1
-sc.exe delete WinDivert14 >nul 2>&1
-goto :eof
-
 :RUN_GUI
 call :CHECK_BINARIES
 cls
@@ -107,22 +94,13 @@ echo ===================================================================
 echo.
 "%~dp0dpi_bypass.exe" --console
 echo.
-echo [*] Выгрузка WinDivert из ядра Windows...
-call :CLEAN_SERVICES_SILENT
 pause
 goto MENU
 
 :FORCE_CLEAN
 cls
-echo [*] Принудительная остановка и удаление сетевых хуков WinDivert...
-call :CLEAN_SERVICES_SILENT
-echo.
-echo ===================================================================
-echo [УСПЕХ] Драйвер WinDivert полностью выгружен из ядра Windows!
-echo Сетевой стек работает в чистом штатном режиме.
-echo Никакие фоновые службы при перезагрузке ПК стартовать не будут.
-echo ===================================================================
-echo.
+echo [*] Остановка службы KillFuckDPI. Окно и консоль закрываются отдельно.
+sc.exe stop KillFuckDPI
 pause
 goto MENU
 
@@ -146,5 +124,4 @@ pause
 goto MENU
 
 :EXIT_APP
-call :CLEAN_SERVICES_SILENT
 exit /b
