@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <string>
+#include <array>
 
 namespace kfdpi {
 
@@ -28,6 +29,13 @@ private:
     void Apply(int command);
     void Toggle();
     void DrawOwnerButton(LPDRAWITEMSTRUCT item);
+    struct Motion {
+        ULONGLONG down{}, up{};
+        bool hover{};
+    };
+    std::array<Motion, 9> motions_{};
+    static LRESULT CALLBACK ButtonProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+    static double PressAmount(const Motion& motion, ULONGLONG now);
     void PaintWindow(HWND hWnd, HDC hdc, int width, int height);
 
     static constexpr int kWinWidth = 600;

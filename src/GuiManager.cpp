@@ -6,6 +6,10 @@
 #include <atomic>
 #include <cstdint>
 #include <iterator>
+#include <cmath>
+#include <objidl.h>
+#include <gdiplus.h>
+#pragma comment(lib, "gdiplus.lib")
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -39,15 +43,16 @@ extern std::atomic<uint64_t> g_stat_tls, g_stat_quic, g_stat_discord_voice;
 namespace kfdpi {
 
 namespace {
-constexpr COLORREF COL_BG = RGB(18, 18, 18);
+constexpr COLORREF COL_BG = RGB(243, 244, 249);
 constexpr COLORREF COL_HEADER = COL_BG;
-constexpr COLORREF COL_CARD = RGB(27, 27, 27);
-constexpr COLORREF COL_BORDER = RGB(55, 55, 55);
-constexpr COLORREF COL_TEXT_MAIN = RGB(239, 239, 235);
-constexpr COLORREF COL_TEXT_SEC = RGB(165, 165, 160);
-constexpr COLORREF COL_ACCENT = RGB(171, 210, 162);
-constexpr COLORREF COL_SELECTED = RGB(38, 38, 38);
-constexpr COLORREF COL_BTN_RED = RGB(194, 61, 76);
+constexpr COLORREF COL_CARD = RGB(255, 255, 255);
+constexpr COLORREF COL_BORDER = RGB(221, 224, 232);
+constexpr COLORREF COL_TEXT_MAIN = RGB(29, 30, 36);
+constexpr COLORREF COL_TEXT_SEC = RGB(97, 101, 114);
+constexpr COLORREF COL_ACCENT = RGB(0, 104, 221);
+constexpr COLORREF COL_SELECTED = RGB(228, 231, 239);
+constexpr COLORREF COL_BTN_RED = RGB(210, 56, 55);
+constexpr UINT_PTR MOTION_TIMER = 2;
 
 struct Strategy {
     const char* value;
@@ -70,15 +75,26 @@ void Label(HDC dc, HFONT font, COLORREF color, RECT bounds, const wchar_t* text,
 }
 
 void FillRoundRect(HDC hdc, const RECT& rc, int radius, COLORREF fill, COLORREF border) {
-    HBRUSH hbr = CreateSolidBrush(fill);
-    HPEN hpen = CreatePen(PS_SOLID, 1, border);
-    HGDIOBJ old_br = SelectObject(hdc, hbr);
-    HGDIOBJ old_pen = SelectObject(hdc, hpen);
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-    SelectObject(hdc, old_br);
-    SelectObject(hdc, old_pen);
-    DeleteObject(hbr);
-    DeleteObject(hpen);
+    using namespace Gdiplus;
+    if (radius <= 1) {
+        auto brush = CreateSolidBrush(fill);
+        FillRect(hdc, &rc, brush);
+        DeleteObject(brush);
+        return;
+    }
+    Graphics g(hdc);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    GraphicsPath path;
+    int x = rc.right - radius - 1, y = rc.bottom - radius - 1;
+    path.AddArc(rc.left, rc.top, radius, radius, 180, 90);
+    path.AddArc(x, rc.top, radius, radius, 270, 90);
+    path.AddArc(x, y, radius, radius, 0, 90);
+    path.AddArc(rc.left, y, radius, radius, 90, 90);
+    path.CloseFigure();
+    SolidBrush brush(Color(GetRValue(fill), GetGValue(fill), GetBValue(fill)));
+    Pen pen(Color(GetRValue(border), GetGValue(border), GetBValue(border)));
+    g.FillPath(&brush, &path);
+    g.DrawPath(&pen, &path);
 }
 
 int HitTestCaptionButton(int x, int y, int win_width, int header_height, int btn_width) {
@@ -100,6 +116,9 @@ GuiManager::~GuiManager() {
 }
 
 int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token{};
+    if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok) return 1;
     INITCOMMONCONTROLSEX icex = { sizeof(icex), ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icex);
 
@@ -132,7 +151,10 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
         NULL, NULL, hInstance, this
     );
 
-    if (!hwnd_main_) return 1;
+    if (!hwnd_main_) {
+        Gdiplus::GdiplusShutdown(token);
+        return 1;
+    }
 
     // Нативное скругление углов Windows 11 + тень DWM
     DWORD corner = DWMWCP_ROUND;
@@ -141,7 +163,7 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
     DwmExtendFrameIntoClientArea(hwnd_main_, &shadow);
 
     // Мягкие скруглённые границы для Windows 10 и корректного клиппинга
-    HRGN hRgn = CreateRoundRectRgn(0, 0, kWinWidth + 1, kWinHeight + 1, 14, 14);
+    HRGN hRgn = CreateRoundRectRgn(0, 0, kWinWidth + 1, kWinHeight + 1, 36, 36);
     SetWindowRgn(hwnd_main_, hRgn, TRUE);
 
     auto font = [](int size, int weight) {
@@ -149,23 +171,25 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     };
     hfont_header_ = font(15, FW_BOLD);
-    hfont_title_ = font(30, FW_NORMAL);
-    hfont_sub_ = CreateFontW(-25, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Consolas");
+    hfont_title_ = font(28, FW_SEMIBOLD);
+    hfont_sub_ = font(23, FW_SEMIBOLD);
     hfont_bold_ = font(15, FW_SEMIBOLD);
     hfont_body_ = font(14, FW_NORMAL);
     hfont_small_ = font(13, FW_NORMAL);
 
+    size_t index = 0;
     auto button = [&](int id, const wchar_t* caption, int x, int y, int w, int h) {
-        return CreateWindowExW(0, L"BUTTON", caption, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+        HWND child = CreateWindowExW(0, L"BUTTON", caption, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
             x, y, w, h, hwnd_main_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInstance, NULL);
+        SetWindowSubclass(child, ButtonProc, 1, reinterpret_cast<DWORD_PTR>(&motions_.at(index++)));
+        return child;
     };
-    hwnd_btn_toggle_ = button(ID_BTN_TOGGLE, L"Запустить", 404, 94, 150, 44);
+    hwnd_btn_toggle_ = button(ID_BTN_TOGGLE, L"Запустить", 410, 88, 144, 44);
     for (int i = 0; i < static_cast<int>(std::size(strategies)); ++i)
-        button(ID_STRATEGY + i, strategies[i].name, 24 + i * 140, 280, 132, 44);
+        button(ID_STRATEGY + i, strategies[i].name, 28 + i * 136, 278, 136, 38);
     button(ID_SCOPE, L"Только по спискам", 24, 368, 552, 68);
     button(ID_BTN_CONFIG, L"Настройки", 24, 456, 176, 40);
-    button(ID_BTN_RELOAD, L"Применить из файла", 212, 456, 176, 40);
+    button(ID_BTN_RELOAD, L"Обновить из файла", 212, 456, 176, 40);
     button(ID_BTN_VERIFY, L"Проверить сеть", 400, 456, 176, 40);
 
     CreateTrayIcon(hwnd_main_);
@@ -182,6 +206,7 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
             DispatchMessageW(&msg);
         }
     }
+    Gdiplus::GdiplusShutdown(token);
     return 0;
 }
 
@@ -272,35 +297,90 @@ void GuiManager::ShowContextMenu(HWND hWnd) {
     DestroyMenu(hMenu);
 }
 
+// A quick tap still completes the short inward movement before returning.
+double GuiManager::PressAmount(const Motion& motion, ULONGLONG now) {
+    if (!motion.down) return 0;
+    if (now < motion.down + 85) {
+        const double t = (now - motion.down) / 85.0;
+        return t * (2 - t);
+    }
+    if (!motion.up) return 1;
+    const auto release = (std::max)(motion.up, motion.down + 85);
+    const double t = (std::min)(1.0, (now - release) / 200.0);
+    return (1 - t) * (1 - t) * (1 - t);
+}
+
+LRESULT CALLBACK GuiManager::ButtonProc(HWND button, UINT msg, WPARAM key, LPARAM data,
+                                       UINT_PTR subclass, DWORD_PTR ref) {
+    auto& motion = *reinterpret_cast<Motion*>(ref);
+    if (msg == WM_MOUSEMOVE && !motion.hover) {
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, button, 0};
+        TrackMouseEvent(&track);
+        motion.hover = true;
+        InvalidateRect(button, nullptr, FALSE);
+    } else if (msg == WM_MOUSELEAVE) {
+        motion.hover = false;
+        InvalidateRect(button, nullptr, FALSE);
+    } else if (msg == WM_LBUTTONDOWN || (msg == WM_KEYDOWN && key == VK_SPACE && !(data & (1L << 30)))) {
+        motion.down = GetTickCount64();
+        motion.up = 0;
+        SetTimer(button, MOTION_TIMER, 15, nullptr);
+    } else if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE ||
+               msg == WM_KILLFOCUS || (msg == WM_KEYUP && key == VK_SPACE)) {
+        if (motion.down && !motion.up) {
+            motion.up = GetTickCount64();
+            SetTimer(button, MOTION_TIMER, 15, nullptr);
+        }
+    } else if (msg == WM_TIMER && key == MOTION_TIMER) {
+        const auto now = GetTickCount64();
+        if (motion.up && PressAmount(motion, now) == 0) motion.down = 0;
+        if (!motion.down || (!motion.up && now >= motion.down + 85)) KillTimer(button, MOTION_TIMER);
+        InvalidateRect(button, nullptr, FALSE);
+        return 0;
+    } else if (msg == WM_NCDESTROY) {
+        KillTimer(button, MOTION_TIMER);
+        RemoveWindowSubclass(button, ButtonProc, subclass);
+    }
+    return DefSubclassProc(button, msg, key, data);
+}
+
 void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
-    auto dc = item->hDC;
+    DWORD_PTR ref{};
+    if (!GetWindowSubclass(item->hwndItem, ButtonProc, 1, &ref)) return;
+    const auto& motion = *reinterpret_cast<Motion*>(ref);
+    auto dc = CreateCompatibleDC(item->hDC);
     RECT rc = item->rcItem;
+    auto bitmap = CreateCompatibleBitmap(item->hDC, rc.right, rc.bottom);
+    auto oldBitmap = SelectObject(dc, bitmap);
     const auto id = item->CtlID;
     const auto cfg = ConfigManager::Instance().Get();
     const bool primary = id == ID_BTN_TOGGLE;
     const bool strategy = id >= ID_STRATEGY && id < ID_STRATEGY + std::size(strategies);
     const bool selected = strategy && cfg.strategy == strategies[id - ID_STRATEGY].value;
     const bool pressed = (item->itemState & ODS_SELECTED) != 0;
-    COLORREF fill = selected ? COL_SELECTED : COL_CARD;
-    COLORREF border = selected ? COL_ACCENT : COL_BORDER;
-    COLORREF ink = selected ? COL_ACCENT : COL_TEXT_MAIN;
-    if (primary) {
-        fill = border = COL_TEXT_MAIN;
-        ink = COL_BG;
-    }
-    if (pressed) {
-        fill = RGB(65, 65, 65);
-        ink = COL_TEXT_MAIN;
-    }
-    if (primary) {
-        HBRUSH bg = CreateSolidBrush(COL_CARD);
-        FillRect(dc, &rc, bg);
-        DeleteObject(bg);
-    } else FillRect(dc, &rc, hbr_bg_);
-    FillRoundRect(dc, rc, 8, fill, border);
-    if (selected) {
-        FillRoundRect(dc, {12, rc.bottom - 3, rc.right - 12, rc.bottom - 1}, 1, COL_ACCENT, COL_ACCENT);
-    }
+    const auto background = primary ? COL_CARD : strategy ? COL_SELECTED : COL_BG;
+    auto bg = CreateSolidBrush(background);
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+    const auto amount = PressAmount(motion, GetTickCount64());
+    const float scale = 1.f - static_cast<float>(amount) * (id == ID_SCOPE ? .025f : .08f);
+    SetGraphicsMode(dc, GM_ADVANCED);
+    XFORM xf{scale, 0, 0, scale, rc.right * (1-scale)/2, rc.bottom * (1-scale)/2};
+    SetWorldTransform(dc, &xf);
+
+    COLORREF fill = strategy && !selected ? COL_SELECTED : COL_CARD;
+    COLORREF ink = primary ? COL_CARD : strategy && !selected ? COL_TEXT_SEC : COL_TEXT_MAIN;
+    if (motion.hover) fill = RGB(235, 241, 252);
+    if (pressed) fill = RGB(213, 227, 248);
+    if (primary) fill = pressed ? RGB(0, 78, 182) : motion.hover ? RGB(0, 119, 239) : COL_ACCENT;
+    if (selected) fill = COL_CARD;
+    // GDI+ draws the silhouette in device pixels. Text follows the DC transform.
+    RECT face = rc;
+    InflateRect(&face, -static_cast<int>(std::round(xf.eDx)), -static_cast<int>(std::round(xf.eDy)));
+    ModifyWorldTransform(dc, nullptr, MWT_IDENTITY);
+    FillRoundRect(dc, face, strategy ? 18 : id == ID_SCOPE ? 30 : 24, fill,
+                  primary || strategy ? fill : COL_BORDER);
+    SetWorldTransform(dc, &xf);
     wchar_t caption[90]{};
     GetWindowTextW(item->hwndItem, caption, 90);
     if (id == ID_SCOPE) {
@@ -309,17 +389,22 @@ void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
             L"Только TCP для доменов из списков. UDP идёт напрямую." :
             L"Обработка по config.ini, включая сайты вне списков.");
         const int x = cfg.listed_only ? 509 : 489;
-        auto track = cfg.listed_only ? COL_ACCENT : RGB(83, 83, 80);
+        auto track = cfg.listed_only ? RGB(45, 182, 91) : RGB(198, 201, 210);
         FillRoundRect(dc, {486, 22, 532, 47}, 25, track, track);
-        FillRoundRect(dc, {x, 25, x + 20, 44}, 19, COL_BG, COL_BG);
+        FillRoundRect(dc, {x, 25, x + 20, 44}, 18, COL_CARD, COL_CARD);
     } else {
-        Label(dc, primary ? hfont_bold_ : hfont_body_, ink, rc, caption, DT_CENTER);
+        Label(dc, primary || selected ? hfont_bold_ : hfont_body_, ink, rc, caption, DT_CENTER);
     }
     if ((item->itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS &&
         !(SendMessageW(hwnd_main_, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
         InflateRect(&rc, -5, -5);
         DrawFocusRect(dc, &rc);
     }
+    ModifyWorldTransform(dc, nullptr, MWT_IDENTITY);
+    BitBlt(item->hDC, 0, 0, item->rcItem.right, item->rcItem.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
 }
 
 void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
@@ -338,7 +423,7 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
     HPEN hpen_outer = CreatePen(PS_SOLID, 1, COL_BORDER);
     HGDIOBJ old_pen = SelectObject(mem_dc, hpen_outer);
     HGDIOBJ old_br = SelectObject(mem_dc, GetStockObject(NULL_BRUSH));
-    RoundRect(mem_dc, 0, 0, width, height, 14, 14);
+    RoundRect(mem_dc, 0, 0, width, height, 36, 36);
     SelectObject(mem_dc, old_br);
     SelectObject(mem_dc, old_pen);
     DeleteObject(hpen_outer);
@@ -356,13 +441,7 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
     SelectObject(mem_dc, old_pen);
     DeleteObject(hpen_line);
 
-    for (int i = 0; i < 3; ++i) {
-        int x = 24 + 6 * i;
-        FillRoundRect(mem_dc, {x, 22 - i * 4, x + 4, 30}, 4, COL_ACCENT, COL_ACCENT);
-    }
-    Label(mem_dc, hfont_header_, COL_TEXT_MAIN, {50, 0, 192, 44}, L"KILL F#CK DPI");
-    Label(mem_dc, hfont_small_, COL_TEXT_SEC, {200, 0, 450, 44}, L"Управление соединением");
-
+    Label(mem_dc, hfont_header_, COL_TEXT_MAIN, {150, 0, 450, 44}, L"KILL F#CK DPI", DT_CENTER);
     // Кнопка Свернуть [-]
     RECT rc_min = { width - kBtnWinWidth * 2, 1, width - kBtnWinWidth, kHeaderHeight };
     if (hovered_caption_btn_ == 1) {
@@ -398,15 +477,21 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
     DeleteObject(hpen_cls);
 
     const auto cfg = ConfigManager::Instance().Get();
-    FillRoundRect(mem_dc, {24, 62, 576, 224}, 8, COL_CARD, COL_CARD);
+    FillRoundRect(mem_dc, {24, 62, 576, 230}, 36, COL_CARD, COL_BORDER);
     const bool running = state_ == State::Running;
-    auto accent = running ? COL_ACCENT : state_ == State::Failed ? RGB(255, 139, 131) :
-        state_ == State::Starting ? RGB(255, 203, 117) : COL_TEXT_SEC;
+    auto accent = running ? RGB(28, 172, 91) : state_ == State::Failed ? RGB(185, 43, 42) :
+        state_ == State::Starting ? RGB(217, 143, 13) : COL_TEXT_SEC;
     auto title = running ? L"Обход активен" : state_ == State::Starting ? L"Запуск…" :
         state_ == State::Failed ? L"Ошибка обхода" : L"Обход остановлен";
-    FillRoundRect(mem_dc, {46, 77, 52, 83}, 6, accent, accent);
-    Label(mem_dc, hfont_small_, accent, {60, 68, 350, 91}, L"Текущий сеанс");
-    Label(mem_dc, hfont_title_, COL_TEXT_MAIN, {44, 90, 400, 130}, title);
+    {
+        Gdiplus::Graphics graphics(mem_dc);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::Pen stroke(Gdiplus::Color(GetRValue(accent), GetGValue(accent), GetBValue(accent)), 3.6f);
+        stroke.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+        graphics.DrawArc(&stroke, 48, 91, 39, 39, -58.f, 296.f);
+        graphics.DrawLine(&stroke, 67, 87, 67, 108);
+    }
+    Label(mem_dc, hfont_title_, COL_TEXT_MAIN, {106, 76, 407, 116}, title);
 
     wchar_t detail[120]{};
     if (running) {
@@ -425,8 +510,8 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
         swprintf_s(detail, L"%s  ·  Код %lu", hint, error_);
     }
     Label(mem_dc, hfont_body_, state_ == State::Failed ? accent : COL_TEXT_SEC,
-          {46, 130, 399, 152}, detail);
-    FillRoundRect(mem_dc, {46, 163, 554, 164}, 1, COL_BORDER, COL_BORDER);
+          {107, 114, 409, 142}, detail);
+    FillRoundRect(mem_dc, {46, 155, 554, 156}, 1, COL_BORDER, COL_BORDER);
 
     auto metric = [&](int x, const wchar_t* name, uint64_t count) {
         Label(mem_dc, hfont_small_, COL_TEXT_SEC, {x, 169, x + 155, 187}, name);
@@ -436,6 +521,7 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
     metric(220, L"Отклонено UDP 443", g_stat_quic.load());
     metric(394, L"UDP на портах связи", g_stat_discord_voice.load());
 
+    FillRoundRect(mem_dc, {24, 274, 576, 320}, 26, COL_SELECTED, COL_SELECTED);
     Label(mem_dc, hfont_bold_, COL_TEXT_MAIN, {24, 238, 210, 270}, L"Стратегия TCP");
     const auto info = L"Разделение: " + std::wstring(cfg.split_position.begin(), cfg.split_position.end());
     Label(mem_dc, hfont_small_, COL_TEXT_SEC, {220, 238, 576, 270}, info.c_str(), DT_RIGHT);
@@ -540,7 +626,7 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
                 } else if (is_divert_running() && gui.state_ == State::Starting) {
                     gui.SetState(State::Running);
                 } else if (IsWindowVisible(hWnd)) {
-                    RECT card{24, 62, 576, 224};
+                    RECT card{24, 62, 576, 230};
                     InvalidateRect(hWnd, &card, FALSE);
                 }
             }

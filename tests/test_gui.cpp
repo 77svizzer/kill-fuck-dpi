@@ -16,7 +16,7 @@ void stop_divert() { running = false; }
 bool is_divert_running() { return running; }
 DWORD divert_error() { return error; }
 
-static void Capture(HWND window) {
+static int Capture(HWND window, const char* path = "../panel.bmp") {
     RECT rect{};
     GetClientRect(window, &rect);
     HDC dc = CreateCompatibleDC(nullptr);
@@ -37,13 +37,19 @@ static void Capture(HWND window) {
     file.bfType = 0x4D42;
     file.bfOffBits = sizeof(file) + sizeof(hdr);
     file.bfSize = file.bfOffBits + rect.right * rect.bottom * 4;
-    std::ofstream out("../panel.bmp", std::ios::binary);
+    int blueWidth = 0;
+    for (int x = 410; x < 554; ++x) {
+        COLORREF color = GetPixel(dc, x, 96);
+        if (GetBValue(color) > GetRValue(color) + 60) ++blueWidth;
+    }
+    std::ofstream out(path, std::ios::binary);
     out.write(reinterpret_cast<char*>(&file), sizeof(file));
     out.write(reinterpret_cast<char*>(&hdr), sizeof(hdr));
     out.write(static_cast<char*>(pixels), file.bfSize - file.bfOffBits);
     SelectObject(dc, old);
     DeleteObject(bitmap);
     DeleteDC(dc);
+    return blueWidth;
 }
 
 static BOOL CALLBACK Exercise(HWND window, LPARAM) {
@@ -57,22 +63,41 @@ static BOOL CALLBACK Exercise(HWND window, LPARAM) {
     };
     SendMessageW(window, WM_TIMER, 1, 0);
     assert(running && starts == 1);
-    Capture(window);
+    const int normal = Capture(window);
+    {
+        auto toggle = GetDlgItem(window, 1001);
+        SendMessageW(toggle, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 20));
+        Sleep(110);
+        const int held = Capture(window, "../held.bmp");
+        assert(held > 0 && held < normal);
+        SendMessageW(toggle, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(-10, -10));
+        SendMessageW(toggle, WM_LBUTTONUP, 0, MAKELPARAM(-10, -10));
+        Sleep(240);
+        assert(Capture(window, "../released.bmp") == normal);
+        assert(running && starts == 1);
+        SendMessageW(toggle, WM_KEYDOWN, VK_SPACE, 0);
+        SendMessageW(toggle, WM_KEYUP, VK_SPACE, 0);
+        Sleep(85);
+        assert(Capture(window, "../tap.bmp") < normal);
+        assert(!running);
+        click(1001);
+        assert(running && starts == 2);
+    }
     click(1013);
-    assert(starts == 2 && kfdpi::ConfigManager::Instance().Get().strategy == "split2");
+    assert(starts == 3 && kfdpi::ConfigManager::Instance().Get().strategy == "split2");
     click(1005);
-    assert(starts == 3 && kfdpi::ConfigManager::Instance().Get().listed_only);
+    assert(starts == 4 && kfdpi::ConfigManager::Instance().Get().listed_only);
     click(1001);
     assert(!running);
     click(1002);
-    assert(!running && starts == 3);
+    assert(!running && starts == 4);
     click(1001);
     error = ERROR_ACCESS_DENIED;
     running = false;
     SendMessageW(window, WM_TIMER, 1, 0);
     error = 0;
     click(1001);
-    assert(running && starts == 5);
+    assert(running && starts == 6);
     PostMessageW(window, WM_CLOSE, 0, 0);
     return FALSE;
 }
@@ -89,7 +114,7 @@ int main() {
         EnumThreadWindows(GetCurrentThreadId(), Exercise, 0);
     });
     int result = kfdpi::GuiManager::Instance().Run(GetModuleHandleW(nullptr), SW_HIDE);
-    assert(!running && starts == 5);
+    assert(!running && starts == 6);
     fs::current_path(cwd);
     fs::remove(dir / "config.ini");
     fs::remove(dir);
