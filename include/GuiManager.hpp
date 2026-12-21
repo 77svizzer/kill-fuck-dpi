@@ -33,7 +33,11 @@ private:
         ULONGLONG down{}, up{};
         bool hover{};
     };
-    std::array<Motion, 9> motions_{};
+    std::array<Motion, 10> motions_{};
+    bool dark_{false};
+    double themeMix_{}, themeFrom_{};
+    ULONGLONG themeStart_{};
+    void AnimateTheme();
     static LRESULT CALLBACK ButtonProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
     static double PressAmount(const Motion& motion, ULONGLONG now);
     void PaintWindow(HWND hWnd, HDC hdc, int width, int height);

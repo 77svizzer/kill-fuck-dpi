@@ -26,6 +26,7 @@
 #define ID_BTN_RELOAD   1002
 #define ID_BTN_CONFIG   1003
 #define ID_BTN_VERIFY   1004
+#define ID_THEME        1006
 #define ID_SCOPE        1005
 #define ID_STRATEGY     1010
 
@@ -43,15 +44,31 @@ extern std::atomic<uint64_t> g_stat_tls, g_stat_quic, g_stat_discord_voice;
 namespace kfdpi {
 
 namespace {
-constexpr COLORREF COL_BG = RGB(243, 244, 249);
-constexpr COLORREF COL_HEADER = COL_BG;
-constexpr COLORREF COL_CARD = RGB(255, 255, 255);
-constexpr COLORREF COL_BORDER = RGB(221, 224, 232);
-constexpr COLORREF COL_TEXT_MAIN = RGB(29, 30, 36);
-constexpr COLORREF COL_TEXT_SEC = RGB(97, 101, 114);
-constexpr COLORREF COL_ACCENT = RGB(0, 104, 221);
-constexpr COLORREF COL_SELECTED = RGB(228, 231, 239);
-constexpr COLORREF COL_BTN_RED = RGB(210, 56, 55);
+constexpr COLORREF WHITE = RGB(255,255,255);
+struct Palette {
+    COLORREF bg, card, border, text, secondary, blue, track, hover, pressed, knob;
+};
+constexpr Palette day{WHITE, RGB(239,246,255), RGB(208,226,250), RGB(12,48,103),
+    RGB(60,94,147), RGB(0,93,224), RGB(225,237,254), RGB(212,231,255), RGB(189,216,253), RGB(151,183,226)};
+constexpr Palette night{RGB(9,18,37), RGB(17,34,63), RGB(39,65,106), RGB(222,237,255),
+    RGB(158,188,231), RGB(73,153,255), RGB(23,44,80), RGB(32,59,101), RGB(43,76,126), RGB(65,92,134)};
+Palette colors = day;
+
+COLORREF Mix(COLORREF a, COLORREF b, double t) {
+    auto channel = [t](int x, int y) { return std::lround(x + (y - x) * t); };
+    return RGB(channel(GetRValue(a), GetRValue(b)), channel(GetGValue(a), GetGValue(b)),
+               channel(GetBValue(a), GetBValue(b)));
+}
+
+void UpdateColors(double t) {
+    colors = {Mix(day.bg, night.bg, t), Mix(day.card, night.card, t),
+              Mix(day.border, night.border, t), Mix(day.text, night.text, t),
+              Mix(day.secondary, night.secondary, t), Mix(day.blue, night.blue, t),
+              Mix(day.track, night.track, t), Mix(day.hover, night.hover, t),
+              Mix(day.pressed, night.pressed, t), Mix(day.knob, night.knob, t)};
+}
+constexpr auto appearance = L".\\appearance.ini";
+constexpr UINT_PTR THEME_TIMER = 3;
 constexpr UINT_PTR MOTION_TIMER = 2;
 
 struct Strategy {
@@ -124,7 +141,10 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
 
     const wchar_t CLASS_NAME[] = L"KillFuckDpiGuiWindow";
 
-    hbr_bg_      = CreateSolidBrush(COL_BG);
+    dark_ = GetPrivateProfileIntW(L"Panel", L"Dark", 0, appearance) != 0;
+    themeMix_ = dark_ ? 1.0 : 0.0;
+    UpdateColors(themeMix_);
+    hbr_bg_ = CreateSolidBrush(colors.bg);
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(WNDCLASSEXW);
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -158,13 +178,13 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
 
     // Нативное скругление углов Windows 11 + тень DWM
     DWORD corner = DWMWCP_ROUND;
-    DwmSetWindowAttribute(hwnd_main_, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
-    MARGINS shadow = { 1, 1, 1, 1 };
-    DwmExtendFrameIntoClientArea(hwnd_main_, &shadow);
-
-    // Мягкие скруглённые границы для Windows 10 и корректного клиппинга
-    HRGN hRgn = CreateRoundRectRgn(0, 0, kWinWidth + 1, kWinHeight + 1, 36, 36);
-    SetWindowRgn(hwnd_main_, hRgn, TRUE);
+    if (SUCCEEDED(DwmSetWindowAttribute(hwnd_main_, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner)))) {
+        MARGINS shadow{1, 1, 1, 1};
+        DwmExtendFrameIntoClientArea(hwnd_main_, &shadow);
+    } else {
+        HRGN region = CreateRoundRectRgn(0, 0, kWinWidth + 1, kWinHeight + 1, 36, 36);
+        if (region && !SetWindowRgn(hwnd_main_, region, TRUE)) DeleteObject(region);
+    }
 
     auto font = [](int size, int weight) {
         return CreateFontW(-size, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -192,6 +212,7 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
     button(ID_BTN_RELOAD, L"Обновить из файла", 212, 456, 176, 40);
     button(ID_BTN_VERIFY, L"Проверить сеть", 400, 456, 176, 40);
 
+    button(ID_THEME, L"Тёмная тема", 334, 4, 160, 36);
     CreateTrayIcon(hwnd_main_);
     SetTimer(hwnd_main_, 1, 500, NULL);
     Toggle();
@@ -344,6 +365,14 @@ LRESULT CALLBACK GuiManager::ButtonProc(HWND button, UINT msg, WPARAM key, LPARA
     return DefSubclassProc(button, msg, key, data);
 }
 
+void GuiManager::AnimateTheme() {
+    const double t = (std::min)(1.0, (GetTickCount64() - themeStart_) / 260.0);
+    themeMix_ = themeFrom_ + ((dark_ ? 1.0 : 0.0) - themeFrom_) * t * t * (3 - 2 * t);
+    UpdateColors(themeMix_);
+    if (t >= 1.0) KillTimer(hwnd_main_, THEME_TIMER);
+    RedrawWindow(hwnd_main_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
 void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
     DWORD_PTR ref{};
     if (!GetWindowSubclass(item->hwndItem, ButtonProc, 1, &ref)) return;
@@ -358,7 +387,7 @@ void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
     const bool strategy = id >= ID_STRATEGY && id < ID_STRATEGY + std::size(strategies);
     const bool selected = strategy && cfg.strategy == strategies[id - ID_STRATEGY].value;
     const bool pressed = (item->itemState & ODS_SELECTED) != 0;
-    const auto background = primary ? COL_CARD : strategy ? COL_SELECTED : COL_BG;
+    const auto background = primary ? colors.card : strategy ? colors.track : colors.bg;
     auto bg = CreateSolidBrush(background);
     FillRect(dc, &rc, bg);
     DeleteObject(bg);
@@ -368,30 +397,37 @@ void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
     XFORM xf{scale, 0, 0, scale, rc.right * (1-scale)/2, rc.bottom * (1-scale)/2};
     SetWorldTransform(dc, &xf);
 
-    COLORREF fill = strategy && !selected ? COL_SELECTED : COL_CARD;
-    COLORREF ink = primary ? COL_CARD : strategy && !selected ? COL_TEXT_SEC : COL_TEXT_MAIN;
-    if (motion.hover) fill = RGB(235, 241, 252);
-    if (pressed) fill = RGB(213, 227, 248);
-    if (primary) fill = pressed ? RGB(0, 78, 182) : motion.hover ? RGB(0, 119, 239) : COL_ACCENT;
-    if (selected) fill = COL_CARD;
+    COLORREF fill = strategy && !selected ? colors.track : colors.card;
+    COLORREF ink = primary || selected ? WHITE : strategy ? colors.secondary : colors.text;
+    if (motion.hover) fill = colors.hover;
+    if (pressed) fill = colors.pressed;
+    if (primary) fill = pressed ? RGB(0, 78, 182) : motion.hover ? RGB(0, 119, 239) : RGB(0, 99, 224);
+    if (selected) fill = RGB(20, 107, 227);
+    if (id == ID_THEME) fill = motion.hover ? colors.card : colors.bg;
     // GDI+ draws the silhouette in device pixels. Text follows the DC transform.
     RECT face = rc;
     InflateRect(&face, -static_cast<int>(std::round(xf.eDx)), -static_cast<int>(std::round(xf.eDy)));
     ModifyWorldTransform(dc, nullptr, MWT_IDENTITY);
     FillRoundRect(dc, face, strategy ? 18 : id == ID_SCOPE ? 30 : 24, fill,
-                  primary || strategy ? fill : COL_BORDER);
+                  primary || strategy || id == ID_THEME ? fill : colors.border);
     SetWorldTransform(dc, &xf);
     wchar_t caption[90]{};
     GetWindowTextW(item->hwndItem, caption, 90);
-    if (id == ID_SCOPE) {
-        Label(dc, hfont_bold_, COL_TEXT_MAIN, {18, 8, 460, 33}, caption);
-        Label(dc, hfont_small_, COL_TEXT_SEC, {18, 32, 470, 56}, cfg.listed_only ?
+    if (id == ID_THEME) {
+        Label(dc, hfont_body_, colors.text, {5, 0, 101, 36}, caption, DT_CENTER);
+        const auto track = Mix(day.knob, RGB(28, 121, 250), themeMix_);
+        const int x = 109 + static_cast<int>(std::round(20 * themeMix_));
+        FillRoundRect(dc, {106, 6, 150, 30}, 23, track, track);
+        FillRoundRect(dc, {x, 9, x + 18, 27}, 17, WHITE, WHITE);
+    } else if (id == ID_SCOPE) {
+        Label(dc, hfont_bold_, colors.text, {18, 8, 460, 33}, caption);
+        Label(dc, hfont_small_, colors.secondary, {18, 32, 470, 56}, cfg.listed_only ?
             L"Только TCP для доменов из списков. UDP идёт напрямую." :
             L"Обработка по config.ini, включая сайты вне списков.");
         const int x = cfg.listed_only ? 509 : 489;
-        auto track = cfg.listed_only ? RGB(45, 182, 91) : RGB(198, 201, 210);
+        auto track = cfg.listed_only ? colors.blue : colors.knob;
         FillRoundRect(dc, {486, 22, 532, 47}, 25, track, track);
-        FillRoundRect(dc, {x, 25, x + 20, 44}, 18, COL_CARD, COL_CARD);
+        FillRoundRect(dc, {x, 25, x + 20, 44}, 18, WHITE, WHITE);
     } else {
         Label(dc, primary || selected ? hfont_bold_ : hfont_body_, ink, rc, caption, DT_CENTER);
     }
@@ -415,41 +451,35 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
 
     // 1. Фон окна
     RECT rc_full = { 0, 0, width, height };
-    HBRUSH hbr_bg = CreateSolidBrush(COL_BG);
+    HBRUSH hbr_bg = CreateSolidBrush(colors.bg);
     FillRect(mem_dc, &rc_full, hbr_bg);
     DeleteObject(hbr_bg);
 
-    // Внешняя тонкая рамка по периметру
-    HPEN hpen_outer = CreatePen(PS_SOLID, 1, COL_BORDER);
-    HGDIOBJ old_pen = SelectObject(mem_dc, hpen_outer);
-    HGDIOBJ old_br = SelectObject(mem_dc, GetStockObject(NULL_BRUSH));
-    RoundRect(mem_dc, 0, 0, width, height, 36, 36);
-    SelectObject(mem_dc, old_br);
-    SelectObject(mem_dc, old_pen);
-    DeleteObject(hpen_outer);
-
-    // 2. Кастомная шапка (перетаскиваемая)
-    RECT rc_header = { 1, 1, width - 1, kHeaderHeight };
-    HBRUSH hbr_hdr = CreateSolidBrush(COL_HEADER);
-    FillRect(mem_dc, &rc_header, hbr_hdr);
-    DeleteObject(hbr_hdr);
-
-    HPEN hpen_line = CreatePen(PS_SOLID, 1, COL_BORDER);
+    // The compositor clips the outer corners. Keep the title bar on the same surface.
+    HGDIOBJ old_pen;
+    HPEN hpen_line = CreatePen(PS_SOLID, 1, colors.border);
     old_pen = SelectObject(mem_dc, hpen_line);
     MoveToEx(mem_dc, 1, kHeaderHeight, NULL);
     LineTo(mem_dc, width - 1, kHeaderHeight);
     SelectObject(mem_dc, old_pen);
     DeleteObject(hpen_line);
 
-    Label(mem_dc, hfont_header_, COL_TEXT_MAIN, {150, 0, 450, 44}, L"KILL F#CK DPI", DT_CENTER);
+    {
+        Gdiplus::Graphics logo(mem_dc);
+        logo.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::Pen pen(Gdiplus::Color(GetRValue(colors.blue), GetGValue(colors.blue), GetBValue(colors.blue)), 3.5f);
+        pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+        for (int i = 0; i < 3; ++i) logo.DrawLine(&pen, 26 + i*7, 27, 31 + i*7, 17);
+    }
+    Label(mem_dc, hfont_header_, colors.text, {56, 0, 300, 44}, L"KILL F#CK DPI");
     // Кнопка Свернуть [-]
     RECT rc_min = { width - kBtnWinWidth * 2, 1, width - kBtnWinWidth, kHeaderHeight };
     if (hovered_caption_btn_ == 1) {
-        HBRUSH hbr_hov = CreateSolidBrush(COL_SELECTED);
+        HBRUSH hbr_hov = CreateSolidBrush(colors.track);
         FillRect(mem_dc, &rc_min, hbr_hov);
         DeleteObject(hbr_hov);
     }
-    HPEN hpen_cap = CreatePen(PS_SOLID, 1, COL_TEXT_SEC);
+    HPEN hpen_cap = CreatePen(PS_SOLID, 1, colors.secondary);
     old_pen = SelectObject(mem_dc, hpen_cap);
     int min_cx = (rc_min.left + rc_min.right) / 2;
     int min_cy = (rc_min.top + rc_min.bottom) / 2;
@@ -461,11 +491,11 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
     // Кнопка Закрыть [X]
     RECT rc_close = { width - kBtnWinWidth, 1, width - 1, kHeaderHeight };
     if (hovered_caption_btn_ == 2) {
-        HBRUSH hbr_cls = CreateSolidBrush(COL_BTN_RED);
+        HBRUSH hbr_cls = CreateSolidBrush(colors.hover);
         FillRect(mem_dc, &rc_close, hbr_cls);
         DeleteObject(hbr_cls);
     }
-    HPEN hpen_cls = CreatePen(PS_SOLID, 1, hovered_caption_btn_ == 2 ? COL_TEXT_MAIN : COL_TEXT_SEC);
+    HPEN hpen_cls = CreatePen(PS_SOLID, 1, hovered_caption_btn_ == 2 ? colors.text : colors.secondary);
     old_pen = SelectObject(mem_dc, hpen_cls);
     int cls_cx = (rc_close.left + rc_close.right) / 2;
     int cls_cy = (rc_close.top + rc_close.bottom) / 2;
@@ -477,10 +507,9 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
     DeleteObject(hpen_cls);
 
     const auto cfg = ConfigManager::Instance().Get();
-    FillRoundRect(mem_dc, {24, 62, 576, 230}, 36, COL_CARD, COL_BORDER);
+    FillRoundRect(mem_dc, {24, 62, 576, 230}, 36, colors.card, colors.border);
     const bool running = state_ == State::Running;
-    auto accent = running ? RGB(28, 172, 91) : state_ == State::Failed ? RGB(185, 43, 42) :
-        state_ == State::Starting ? RGB(217, 143, 13) : COL_TEXT_SEC;
+    auto accent = running ? colors.blue : state_ == State::Failed ? colors.text : colors.secondary;
     auto title = running ? L"Обход активен" : state_ == State::Starting ? L"Запуск…" :
         state_ == State::Failed ? L"Ошибка обхода" : L"Обход остановлен";
     {
@@ -491,7 +520,7 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
         graphics.DrawArc(&stroke, 48, 91, 39, 39, -58.f, 296.f);
         graphics.DrawLine(&stroke, 67, 87, 67, 108);
     }
-    Label(mem_dc, hfont_title_, COL_TEXT_MAIN, {106, 76, 407, 116}, title);
+    Label(mem_dc, hfont_title_, colors.text, {106, 76, 407, 116}, title);
 
     wchar_t detail[120]{};
     if (running) {
@@ -509,27 +538,27 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
             error_ == ERROR_INVALID_PARAMETER ? L"Проверьте target_ports" : L"Ошибка WinDivert";
         swprintf_s(detail, L"%s  ·  Код %lu", hint, error_);
     }
-    Label(mem_dc, hfont_body_, state_ == State::Failed ? accent : COL_TEXT_SEC,
+    Label(mem_dc, hfont_body_, state_ == State::Failed ? accent : colors.secondary,
           {107, 114, 409, 142}, detail);
-    FillRoundRect(mem_dc, {46, 155, 554, 156}, 1, COL_BORDER, COL_BORDER);
+    FillRoundRect(mem_dc, {46, 155, 554, 156}, 1, colors.border, colors.border);
 
     auto metric = [&](int x, const wchar_t* name, uint64_t count) {
-        Label(mem_dc, hfont_small_, COL_TEXT_SEC, {x, 169, x + 155, 187}, name);
-        Label(mem_dc, hfont_sub_, COL_TEXT_MAIN, {x, 185, x + 155, 218}, std::to_wstring(count).c_str());
+        Label(mem_dc, hfont_small_, colors.secondary, {x, 169, x + 155, 187}, name);
+        Label(mem_dc, hfont_sub_, colors.text, {x, 185, x + 155, 218}, std::to_wstring(count).c_str());
     };
     metric(46, L"Разделено ClientHello", g_stat_tls.load());
     metric(220, L"Отклонено UDP 443", g_stat_quic.load());
     metric(394, L"UDP на портах связи", g_stat_discord_voice.load());
 
-    FillRoundRect(mem_dc, {24, 274, 576, 320}, 26, COL_SELECTED, COL_SELECTED);
-    Label(mem_dc, hfont_bold_, COL_TEXT_MAIN, {24, 238, 210, 270}, L"Стратегия TCP");
+    FillRoundRect(mem_dc, {24, 274, 576, 320}, 26, colors.track, colors.track);
+    Label(mem_dc, hfont_bold_, colors.text, {24, 238, 210, 270}, L"Стратегия TCP");
     const auto info = L"Разделение: " + std::wstring(cfg.split_position.begin(), cfg.split_position.end());
-    Label(mem_dc, hfont_small_, COL_TEXT_SEC, {220, 238, 576, 270}, info.c_str(), DT_RIGHT);
+    Label(mem_dc, hfont_small_, colors.secondary, {220, 238, 576, 270}, info.c_str(), DT_RIGHT);
     for (const auto& strategy : strategies) {
         if (cfg.strategy == strategy.value)
-            Label(mem_dc, hfont_body_, COL_TEXT_SEC, {25, 328, 576, 358}, strategy.detail);
+            Label(mem_dc, hfont_body_, colors.secondary, {25, 328, 576, 358}, strategy.detail);
     }
-    Label(mem_dc, hfont_small_, COL_TEXT_SEC, {24, 500, 576, 536},
+    Label(mem_dc, hfont_small_, colors.secondary, {24, 500, 576, 536},
           L"Свернуть — оставить в трее. Закрыть — остановить обход.", DT_CENTER);
 
     BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
@@ -546,6 +575,7 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
         case WM_NCHITTEST: {
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             ScreenToClient(hWnd, &pt);
+            if (pt.x >= 334 && pt.x < 494 && pt.y >= 4 && pt.y < 40) return HTCLIENT;
             if (pt.y >= 0 && pt.y < kHeaderHeight) {
                 int hit = HitTestCaptionButton(pt.x, pt.y, kWinWidth, kHeaderHeight, kBtnWinWidth);
                 if (hit == 0) {
@@ -620,6 +650,10 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
         }
 
         case WM_TIMER:
+            if (wParam == THEME_TIMER) {
+                gui.AnimateTheme();
+                return 0;
+            }
             if (gui.Busy()) {
                 if (auto error = divert_error()) {
                     gui.SetState(State::Failed, error);
@@ -638,7 +672,14 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
 
         case WM_COMMAND: {
             const int id = LOWORD(wParam);
-            if (id == ID_BTN_RELOAD || id == ID_SCOPE ||
+            if (id == ID_THEME) {
+                gui.dark_ = !gui.dark_;
+                gui.themeFrom_ = gui.themeMix_;
+                gui.themeStart_ = GetTickCount64();
+                SetTimer(hWnd, THEME_TIMER, 15, nullptr);
+                if (!WritePrivateProfileStringW(L"Panel", L"Dark", gui.dark_ ? L"1" : L"0", appearance))
+                    MessageBoxW(hWnd, L"Не удалось сохранить тему в appearance.ini.", L"Тема", MB_ICONWARNING);
+            } else if (id == ID_BTN_RELOAD || id == ID_SCOPE ||
                 (id >= ID_STRATEGY && id < ID_STRATEGY + static_cast<int>(std::size(strategies)))) {
                 gui.Apply(id);
             } else if (id == ID_BTN_TOGGLE || id == ID_TRAY_TOGGLE) {
@@ -680,6 +721,7 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
             return 0;
 
         case WM_DESTROY:
+            KillTimer(hWnd, THEME_TIMER);
             KillTimer(hWnd, 1);
             gui.RemoveTrayIcon();
             stop_divert();

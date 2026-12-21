@@ -64,6 +64,16 @@ static BOOL CALLBACK Exercise(HWND window, LPARAM) {
     SendMessageW(window, WM_TIMER, 1, 0);
     assert(running && starts == 1);
     const int normal = Capture(window);
+    click(1006);
+    Sleep(300);
+    SendMessageW(window, WM_TIMER, 3, 0);
+    Capture(window, "../dark.bmp");
+    assert(GetPrivateProfileIntW(L"Panel", L"Dark", 0, L".\\appearance.ini") == 1);
+    click(1006);
+    Sleep(300);
+    SendMessageW(window, WM_TIMER, 3, 0);
+    assert(running && starts == 1);
+    assert(GetPrivateProfileIntW(L"Panel", L"Dark", 1, L".\\appearance.ini") == 0);
     {
         auto toggle = GetDlgItem(window, 1001);
         SendMessageW(toggle, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 20));
@@ -117,6 +127,7 @@ int main() {
     assert(!running && starts == 6);
     fs::current_path(cwd);
     fs::remove(dir / "config.ini");
+    fs::remove(dir / "appearance.ini");
     fs::remove(dir);
     return result;
 }
