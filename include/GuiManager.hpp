@@ -50,6 +50,7 @@ private:
     HWND hwnd_main_{NULL};
     HWND hwnd_btn_toggle_{NULL};
 
+    HANDLE font_resources_[2]{};
     HFONT hfont_header_{NULL};
     HFONT hfont_title_{NULL};
     HFONT hfont_sub_{NULL};

@@ -129,6 +129,8 @@ GuiManager::~GuiManager() {
     if (hfont_bold_) DeleteObject(hfont_bold_);
     if (hfont_body_) DeleteObject(hfont_body_);
     if (hfont_small_) DeleteObject(hfont_small_);
+    for (auto handle : font_resources_)
+        if (handle) RemoveFontMemResourceEx(handle);
     if (hbr_bg_) DeleteObject(hbr_bg_);
 }
 
@@ -189,14 +191,22 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
         if (region && !SetWindowRgn(hwnd_main_, region, TRUE)) DeleteObject(region);
     }
 
-    auto font = [](int size, int weight) {
+    for (int i = 0; i < 2; ++i) {
+        HRSRC res = FindResourceW(hInstance, MAKEINTRESOURCEW(102 + i), MAKEINTRESOURCEW(10));
+        if (!res) continue;
+        auto data = LockResource(LoadResource(hInstance, res));
+        DWORD count = 0;
+        if (data) font_resources_[i] = AddFontMemResourceEx(data, SizeofResource(hInstance, res), nullptr, &count);
+    }
+    const wchar_t* family = font_resources_[0] && font_resources_[1] ? L"Manrope" : L"Segoe UI";
+    auto font = [family](int size, int weight) {
         return CreateFontW(-size, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, family);
     };
     hfont_header_ = font(15, FW_BOLD);
-    hfont_title_ = font(28, FW_SEMIBOLD);
-    hfont_sub_ = font(23, FW_SEMIBOLD);
-    hfont_bold_ = font(15, FW_SEMIBOLD);
+    hfont_title_ = font(26, FW_BOLD);
+    hfont_sub_ = font(22, FW_BOLD);
+    hfont_bold_ = font(14, FW_BOLD);
     hfont_body_ = font(14, FW_NORMAL);
     hfont_small_ = font(13, FW_NORMAL);
 
