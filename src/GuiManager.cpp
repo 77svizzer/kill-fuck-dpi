@@ -1,5 +1,7 @@
 #include "GuiManager.hpp"
 #include "ConfigManager.hpp"
+#include "MatchRoute.hpp"
+#include <mmsystem.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <windowsx.h>
@@ -29,6 +31,9 @@
 #define ID_THEME        1006
 #define ID_LOGIN        1007
 #define ID_AUTO_ENABLE  1008
+#define ID_SOUND        1009
+#define ID_FACEIT       1014
+#define ID_MATCH        1015
 #define ID_SCOPE        1005
 #define ID_STRATEGY     1010
 
@@ -48,12 +53,12 @@ namespace kfdpi {
 namespace {
 constexpr COLORREF WHITE = RGB(255,255,255);
 struct Palette {
-    COLORREF bg, card, border, text, secondary, blue, track, hover, pressed, knob;
+    COLORREF bg, card, border, text, secondary, blue, track, hover, knob;
 };
 constexpr Palette day{WHITE, RGB(239,246,255), RGB(208,226,250), RGB(12,48,103),
-    RGB(60,94,147), RGB(0,93,224), RGB(225,237,254), RGB(212,231,255), RGB(189,216,253), RGB(151,183,226)};
+    RGB(60,94,147), RGB(0,93,224), RGB(225,237,254), RGB(212,231,255), RGB(151,183,226)};
 constexpr Palette night{RGB(9,18,37), RGB(17,34,63), RGB(39,65,106), RGB(222,237,255),
-    RGB(158,188,231), RGB(73,153,255), RGB(23,44,80), RGB(32,59,101), RGB(43,76,126), RGB(65,92,134)};
+    RGB(158,188,231), RGB(73,153,255), RGB(23,44,80), RGB(32,59,101), RGB(65,92,134)};
 Palette colors = day;
 
 COLORREF Mix(COLORREF a, COLORREF b, double t) {
@@ -67,7 +72,11 @@ void UpdateColors(double t) {
               Mix(day.border, night.border, t), Mix(day.text, night.text, t),
               Mix(day.secondary, night.secondary, t), Mix(day.blue, night.blue, t),
               Mix(day.track, night.track, t), Mix(day.hover, night.hover, t),
-              Mix(day.pressed, night.pressed, t), Mix(day.knob, night.knob, t)};
+              Mix(day.knob, night.knob, t)};
+}
+void ClickSound(bool downTone = false) {
+    PlaySoundW(MAKEINTRESOURCEW(downTone ? 105 : 104), GetModuleHandleW(nullptr),
+               SND_RESOURCE | SND_ASYNC | SND_NODEFAULT);
 }
 constexpr auto appearance = L".\\appearance.ini";
 constexpr auto loginKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -175,6 +184,7 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
     dark_ = GetPrivateProfileIntW(L"Panel", L"Dark", 0, appearance) != 0;
     loginStart_ = StartsAtLogin();
     autoEnable_ = GetPrivateProfileIntW(L"Panel", L"AutoEnable", 1, appearance) != 0;
+    sound_ = GetPrivateProfileIntW(L"Panel", L"Sound", 1, appearance) != 0;
     themeMix_ = dark_ ? 1.0 : 0.0;
     UpdateColors(themeMix_);
     hbr_bg_ = CreateSolidBrush(colors.bg);
@@ -251,12 +261,15 @@ int GuiManager::Run(HINSTANCE hInstance, int nCmdShow) {
     hwnd_btn_toggle_ = button(ID_BTN_TOGGLE, L"Запустить", 410, 88, 144, 44);
     for (int i = 0; i < static_cast<int>(std::size(strategies)); ++i)
         button(ID_STRATEGY + i, strategies[i].name, 28 + i * 136, 278, 136, 38);
-    button(ID_SCOPE, L"Только по спискам", 24, 368, 552, 68);
+    button(ID_SCOPE, L"Только по спискам", 24, 368, 270, 68);
+    button(ID_FACEIT, L"FACEIT / CS2", 306, 368, 270, 68);
     button(ID_LOGIN, L"Автозагрузка", 24, 448, 270, 68);
     button(ID_AUTO_ENABLE, L"Автовключение", 306, 448, 270, 68);
-    button(ID_BTN_CONFIG, L"Настройки", 24, 536, 176, 40);
-    button(ID_BTN_RELOAD, L"Обновить из файла", 212, 536, 176, 40);
-    button(ID_BTN_VERIFY, L"Проверить сеть", 400, 536, 176, 40);
+    button(ID_BTN_CONFIG, L"Настройки", 24, 536, 129, 40);
+    button(ID_BTN_RELOAD, L"Перечитать", 165, 536, 129, 40);
+    button(ID_BTN_VERIFY, L"Проверить сеть", 306, 536, 129, 40);
+    button(ID_MATCH, L"Сервер FACEIT", 447, 536, 129, 40);
+    button(ID_SOUND, L"Звук", 208, 4, 117, 36);
 
     button(ID_THEME, L"Тёмная тема", 334, 4, 160, 36);
     CreateTrayIcon(hwnd_main_);
@@ -332,6 +345,8 @@ void GuiManager::Apply(int command) {
         ok = manager.Load("config.ini");
     } else if (command == ID_SCOPE) {
         ok = manager.SetListedOnly(!current.listed_only);
+    } else if (command == ID_FACEIT) {
+        ok = manager.SetFaceitMode(!current.faceit_mode);
     } else {
         const auto& strategy = strategies[command - ID_STRATEGY];
         if (current.strategy == strategy.value) return;
@@ -381,6 +396,8 @@ double GuiManager::PressAmount(const Motion& motion, ULONGLONG now) {
 LRESULT CALLBACK GuiManager::ButtonProc(HWND button, UINT msg, WPARAM key, LPARAM data,
                                        UINT_PTR subclass, DWORD_PTR ref) {
     auto& motion = *reinterpret_cast<Motion*>(ref);
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)
+        SendMessageW(GetParent(button), WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
     if (msg == WM_MOUSEMOVE && !motion.hover) {
         TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, button, 0};
         TrackMouseEvent(&track);
@@ -421,6 +438,43 @@ void GuiManager::AnimateTheme() {
     RedrawWindow(hwnd_main_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
+void GuiManager::StyleMatchWindow(HWND dialog) {
+    BOOL dark = dark_;
+    DwmSetWindowAttribute(dialog, 20, &dark, sizeof(dark));
+    SetWindowSubclass(dialog, [](HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) -> LRESULT {
+        switch (msg) {
+            case WM_DRAWITEM:
+                Instance().DrawOwnerButton(reinterpret_cast<LPDRAWITEMSTRUCT>(lp));
+                return TRUE;
+            case WM_CTLCOLORDLG:
+            case WM_CTLCOLORSTATIC:
+            case WM_CTLCOLOREDIT:
+            case WM_CTLCOLORLISTBOX: {
+                auto dc = reinterpret_cast<HDC>(wp);
+                auto bg = msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX ? colors.card : colors.bg;
+                SetTextColor(dc, colors.text);
+                SetBkColor(dc, bg);
+                SetDCBrushColor(dc, bg);
+                return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+            }
+        }
+        return DefSubclassProc(w, msg, wp, lp);
+    }, 1, 0);
+    for (auto child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        auto id = GetDlgCtrlID(child);
+        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(
+            id == 113 ? hfont_bold_ : hfont_body_), FALSE);
+    }
+    matchMotions_ = {};
+    size_t i = 0;
+    for (int id : {112, 115, 116, 117, IDCANCEL}) {
+        auto button = GetDlgItem(dialog, id);
+        SetWindowSubclass(button, ButtonProc, 1, reinterpret_cast<DWORD_PTR>(&matchMotions_.at(i++)));
+        SendMessageW(button, BM_SETSTYLE, BS_OWNERDRAW, TRUE);
+    }
+    SendMessageW(dialog, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
+}
+
 void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
     DWORD_PTR ref{};
     if (!GetWindowSubclass(item->hwndItem, ButtonProc, 1, &ref)) return;
@@ -431,17 +485,17 @@ void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
     auto oldBitmap = SelectObject(dc, bitmap);
     const auto id = item->CtlID;
     const auto cfg = ConfigManager::Instance().Get();
-    const bool primary = id == ID_BTN_TOGGLE;
+    const bool primary = id == ID_BTN_TOGGLE || id == 117;
     const bool strategy = id >= ID_STRATEGY && id < ID_STRATEGY + std::size(strategies);
     const bool selected = strategy && cfg.strategy == strategies[id - ID_STRATEGY].value;
-    const bool pressed = (item->itemState & ODS_SELECTED) != 0;
-    const auto background = primary ? colors.card : strategy ? colors.track : colors.bg;
+    const bool header = id == ID_THEME || id == ID_SOUND;
+    const auto background = id == ID_BTN_TOGGLE ? colors.card : strategy ? colors.track : colors.bg;
     auto bg = CreateSolidBrush(background);
     FillRect(dc, &rc, bg);
     DeleteObject(bg);
     const auto amount = PressAmount(motion, GetTickCount64());
-    const bool startup = id == ID_LOGIN || id == ID_AUTO_ENABLE;
-    const float scale = 1.f - static_cast<float>(amount) * (id == ID_SCOPE || startup ? .025f : .08f);
+    const bool setting = id == ID_LOGIN || id == ID_AUTO_ENABLE || id == ID_SCOPE || id == ID_FACEIT;
+    const float scale = 1.f - static_cast<float>(amount) * (setting ? .025f : .08f);
     SetGraphicsMode(dc, GM_ADVANCED);
     XFORM xf{scale, 0, 0, scale, rc.right * (1-scale)/2, rc.bottom * (1-scale)/2};
     SetWorldTransform(dc, &xf);
@@ -449,16 +503,19 @@ void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
     COLORREF fill = strategy && !selected ? colors.track : colors.card;
     COLORREF ink = primary || selected ? WHITE : strategy ? colors.secondary : colors.text;
     if (motion.hover) fill = colors.hover;
-    if (pressed) fill = colors.pressed;
-    if (primary) fill = pressed ? RGB(0, 78, 182) : motion.hover ? RGB(0, 119, 239) : RGB(0, 99, 224);
+    if (primary) fill = motion.hover ? RGB(0, 119, 239) : RGB(0, 99, 224);
     if (selected) fill = RGB(20, 107, 227);
-    if (id == ID_THEME) fill = motion.hover ? colors.card : colors.bg;
+    if (header) fill = colors.bg;
+    if (item->itemState & ODS_DISABLED) {
+        fill = colors.bg;
+        ink = Mix(colors.secondary, colors.bg, .37);
+    }
     // GDI+ draws the silhouette in device pixels. Text follows the DC transform.
     RECT face = rc;
     InflateRect(&face, -static_cast<int>(std::round(xf.eDx)), -static_cast<int>(std::round(xf.eDy)));
     ModifyWorldTransform(dc, nullptr, MWT_IDENTITY);
-    FillRoundRect(dc, face, strategy ? 18 : id == ID_SCOPE ? 30 : 24, fill,
-                  primary || strategy || id == ID_THEME ? fill : colors.border);
+    FillRoundRect(dc, face, strategy ? 18 : setting ? 30 : 24, fill,
+                  primary || strategy || header ? fill : colors.border);
     SetWorldTransform(dc, &xf);
     wchar_t caption[90]{};
     GetWindowTextW(item->hwndItem, caption, 90);
@@ -468,35 +525,35 @@ void GuiManager::DrawOwnerButton(LPDRAWITEMSTRUCT item) {
         const int x = 109 + static_cast<int>(std::round(20 * themeMix_));
         FillRoundRect(dc, {106, 6, 150, 30}, 23, track, track);
         FillRoundRect(dc, {x, 9, x + 18, 27}, 17, WHITE, WHITE);
-    } else if (startup) {
-        const bool login = id == ID_LOGIN;
-        const bool enabled = login ? loginStart_ : autoEnable_;
-        Label(dc, hfont_bold_, colors.text, {18, 8, 201, 33}, caption);
-        Label(dc, hfont_small_, colors.secondary, {18, 32, 201, 56},
-              login ? L"При входе в Windows" : L"Обход при запуске");
+    } else if (setting || id == ID_SOUND) {
+        bool enabled = sound_;
+        const wchar_t* subtitle = nullptr;
+        switch (id) {
+            case ID_LOGIN: enabled = loginStart_; subtitle = L"При входе в Windows"; break;
+            case ID_AUTO_ENABLE: enabled = autoEnable_; subtitle = L"Обход при запуске"; break;
+            case ID_SCOPE: enabled = cfg.listed_only; subtitle = L"Только сайты из списков"; break;
+            case ID_FACEIT: enabled = cfg.faceit_mode; subtitle = L"UDP без обработки"; break;
+        }
+        if (subtitle) {
+            Label(dc, hfont_bold_, colors.text, {18, 8, 201, 33}, caption);
+            Label(dc, hfont_small_, colors.secondary, {18, 32, 201, 56}, subtitle);
+        } else Label(dc, hfont_body_, colors.text, {3, 0, 60, 36}, caption, DT_CENTER);
         double t = (std::min)(1.0, (GetTickCount64() - motion.switched) / 180.0);
         t = t * t * (3 - 2 * t);
         if (!enabled) t = 1 - t;
         const auto track = Mix(colors.knob, RGB(28, 121, 250), t);
-        const int x = 209 + static_cast<int>(std::round(20 * t));
-        FillRoundRect(dc, {206, 22, 252, 47}, 25, track, track);
-        FillRoundRect(dc, {x, 25, x + 20, 44}, 18, WHITE, WHITE);
-    } else if (id == ID_SCOPE) {
-        Label(dc, hfont_bold_, colors.text, {18, 8, 460, 33}, caption);
-        Label(dc, hfont_small_, colors.secondary, {18, 32, 470, 56}, cfg.listed_only ?
-            L"Только TCP для доменов из списков. UDP идёт напрямую." :
-            L"Обработка по config.ini, включая сайты вне списков.");
-        const int x = cfg.listed_only ? 509 : 489;
-        auto track = cfg.listed_only ? colors.blue : colors.knob;
-        FillRoundRect(dc, {486, 22, 532, 47}, 25, track, track);
-        FillRoundRect(dc, {x, 25, x + 20, 44}, 18, WHITE, WHITE);
+        const int left = header ? 62 : 206, y = header ? 6 : 22;
+        const int x = left + 3 + static_cast<int>(std::round(20 * t));
+        FillRoundRect(dc, {left,y,left+44,y+24}, 23, track, track);
+        FillRoundRect(dc, {x,y+3,x+18,y+21}, 17, WHITE, WHITE);
     } else {
         Label(dc, primary || selected ? hfont_bold_ : hfont_body_, ink, rc, caption, DT_CENTER);
     }
     if ((item->itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS &&
-        !(SendMessageW(hwnd_main_, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
-        InflateRect(&rc, -5, -5);
-        DrawFocusRect(dc, &rc);
+        !(SendMessageW(GetParent(item->hwndItem), WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+        const int cx = rc.right / 2;
+        COLORREF mark = primary || selected ? WHITE : colors.blue;
+        FillRoundRect(dc, {cx-10,rc.bottom-6,cx+10,rc.bottom-3}, 3, mark, mark);
     }
     ModifyWorldTransform(dc, nullptr, MWT_IDENTITY);
     BitBlt(item->hDC, 0, 0, item->rcItem.right, item->rcItem.bottom, dc, 0, 0, SRCCOPY);
@@ -617,6 +674,7 @@ void GuiManager::PaintWindow(HWND hWnd, HDC hdc, int width, int height) {
             Label(mem_dc, hfont_body_, colors.secondary, {25, 328, 576, 358}, strategy.detail);
     }
     Label(mem_dc, hfont_small_, colors.secondary, {24, 580, 576, 616},
+          HasMatchRoute() ? L"Маршрут FACEIT включён до выхода. Управление в «Сервер FACEIT»." :
           L"Свернуть — оставить в трее. Закрыть — остановить обход.", DT_CENTER);
 
     BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
@@ -633,7 +691,7 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
         case WM_NCHITTEST: {
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             ScreenToClient(hWnd, &pt);
-            if (pt.x >= 334 && pt.x < 494 && pt.y >= 4 && pt.y < 40) return HTCLIENT;
+            if (pt.x >= 208 && pt.x < 494 && pt.y >= 4 && pt.y < 40) return HTCLIENT;
             if (pt.y >= 0 && pt.y < kHeaderHeight) {
                 int hit = HitTestCaptionButton(pt.x, pt.y, kWinWidth, kHeaderHeight, kBtnWinWidth);
                 if (hit == 0) {
@@ -675,6 +733,7 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
             int x = GET_X_LPARAM(lParam);
             int y = GET_Y_LPARAM(lParam);
             int hit = HitTestCaptionButton(x, y, kWinWidth, kHeaderHeight, kBtnWinWidth);
+            if (hit && gui.sound_) ClickSound(true);
             if (hit == 1) {
                 ShowWindow(hWnd, SW_HIDE);
                 return 0;
@@ -708,6 +767,13 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
         }
 
         case WM_TIMER:
+            if (wParam == 4) {
+                if (!HasMatchRoute()) {
+                    KillTimer(hWnd, 4);
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                }
+                return 0;
+            }
             if (wParam == THEME_TIMER) {
                 gui.AnimateTheme();
                 return 0;
@@ -730,17 +796,31 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
 
         case WM_COMMAND: {
             const int id = LOWORD(wParam);
-            if (id == ID_LOGIN || id == ID_AUTO_ENABLE) {
-                const bool login = id == ID_LOGIN;
-                bool& flag = login ? gui.loginStart_ : gui.autoEnable_;
-                const bool saved = login ? SetLoginStart(!flag) :
-                    WritePrivateProfileStringW(L"Panel", L"AutoEnable", flag ? L"0" : L"1", appearance) != FALSE;
-                if (!saved) {
-                    MessageBoxW(hWnd, login ? L"Не удалось изменить автозагрузку Windows." :
-                        L"Не удалось сохранить настройку в appearance.ini.", L"KILL F#CK DPI", MB_ICONWARNING);
-                    return 0;
+            if (lParam && HIWORD(wParam) == BN_CLICKED && gui.sound_ && id != ID_SOUND)
+                ClickSound(id == ID_BTN_TOGGLE && gui.Busy());
+            if (id == ID_MATCH) {
+                ShowMatchRoute(hWnd, gui.sound_ ? ClickSound : nullptr);
+                if (HasMatchRoute()) SetTimer(hWnd, 4, 15000, nullptr);
+                InvalidateRect(hWnd, nullptr, FALSE);
+                return 0;
+            }
+            if (id == ID_LOGIN || id == ID_AUTO_ENABLE || id == ID_SOUND || id == ID_SCOPE || id == ID_FACEIT) {
+                if (id == ID_SCOPE || id == ID_FACEIT) {
+                    gui.Apply(id);
+                } else {
+                    const bool login = id == ID_LOGIN;
+                    bool& flag = login ? gui.loginStart_ : id == ID_SOUND ? gui.sound_ : gui.autoEnable_;
+                    const bool saved = login ? SetLoginStart(!flag) :
+                        WritePrivateProfileStringW(L"Panel", id == ID_SOUND ? L"Sound" : L"AutoEnable",
+                                                   flag ? L"0" : L"1", appearance) != FALSE;
+                    if (!saved) {
+                        MessageBoxW(hWnd, login ? L"Не удалось изменить автозагрузку Windows." :
+                            L"Не удалось сохранить настройку в appearance.ini.", L"KILL F#CK DPI", MB_ICONWARNING);
+                        return 0;
+                    }
+                    flag = !flag;
+                    if (id == ID_SOUND && flag) ClickSound();
                 }
-                flag = !flag;
                 HWND button = GetDlgItem(hWnd, id);
                 DWORD_PTR ref = 0;
                 if (GetWindowSubclass(button, ButtonProc, 1, &ref)) {
@@ -755,7 +835,7 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
                 SetTimer(hWnd, THEME_TIMER, 15, nullptr);
                 if (!WritePrivateProfileStringW(L"Panel", L"Dark", gui.dark_ ? L"1" : L"0", appearance))
                     MessageBoxW(hWnd, L"Не удалось сохранить тему в appearance.ini.", L"Тема", MB_ICONWARNING);
-            } else if (id == ID_BTN_RELOAD || id == ID_SCOPE ||
+            } else if (id == ID_BTN_RELOAD ||
                 (id >= ID_STRATEGY && id < ID_STRATEGY + static_cast<int>(std::size(strategies)))) {
                 gui.Apply(id);
             } else if (id == ID_BTN_TOGGLE || id == ID_TRAY_TOGGLE) {
@@ -793,6 +873,7 @@ LRESULT CALLBACK GuiManager::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPA
             return DefWindowProcW(hWnd, message, wParam, lParam);
 
         case WM_CLOSE:
+            if (!ReleaseMatchRoute(hWnd)) return 0;
             DestroyWindow(hWnd);
             return 0;
 

@@ -17,6 +17,8 @@ struct RuntimeConfig {
     bool discord_voice_fake{true};         // Обход голосовых каналов Discord UDP 50000-65535
     bool use_hostlists{true};              // Использование списков из папки lists/
     bool listed_only{false};               // Только TCP с распознанным доменом из списков
+    bool faceit_mode{false};
+    bool ProcessUdp() const { return !listed_only && !faceit_mode; }
     std::string lists_dir{"lists"};        // Путь к папке списков
     std::vector<uint16_t> target_ports{80, 443, 2053, 2083, 2087, 2096, 8443};
     std::string config_file{"config.ini"};
@@ -35,11 +37,12 @@ public:
     RuntimeConfig Get() const;
     bool SetPreset(const std::string& strategy, const std::string& fooling, bool persist_to_disk = true);
     bool SetListedOnly(bool enabled);
+    bool SetFaceitMode(bool enabled);
     std::string BuildFilter() const;
 
 private:
     ConfigManager() = default;
-    bool Save(const RuntimeConfig& next, bool scope_only);
+    bool Save(const RuntimeConfig& next, const std::string& switch_key = {});
     mutable std::mutex mutex_;
     RuntimeConfig config_;
 };

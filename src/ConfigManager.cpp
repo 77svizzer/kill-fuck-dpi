@@ -80,6 +80,8 @@ bool ConfigManager::Load(const std::string& path) {
             if (!parse_switch(val_lower, next.use_hostlists)) return false;
         } else if (key == "listed_only") {
             if (!parse_switch(val_lower, next.listed_only)) return false;
+        } else if (key == "faceit_mode") {
+            if (!parse_switch(val_lower, next.faceit_mode)) return false;
         } else if (key == "lists_dir") {
             next.lists_dir = val;
         } else if (key == "nfqueue_num") {
@@ -120,7 +122,7 @@ bool ConfigManager::SetPreset(const std::string& strategy, const std::string& fo
     auto next = config_;
     next.strategy = strategy;
     next.fooling = fooling;
-    if (persist_to_disk && !Save(next, false)) return false;
+    if (persist_to_disk && !Save(next)) return false;
     config_ = std::move(next);
     return true;
 }
@@ -129,13 +131,24 @@ bool ConfigManager::SetListedOnly(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto next = config_;
     next.listed_only = enabled;
-    if (!Save(next, true)) return false;
+    if (!Save(next, "listed_only")) return false;
+    config_ = std::move(next);
+    return true;
+}
+
+bool ConfigManager::SetFaceitMode(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto next = config_;
+    next.faceit_mode = enabled;
+    if (!Save(next, "faceit_mode")) return false;
     config_ = std::move(next);
     return true;
 }
 
 // Write a complete sibling file before replacing the original. Called under mutex_.
-bool ConfigManager::Save(const RuntimeConfig& next, bool scope_only) {
+bool ConfigManager::Save(const RuntimeConfig& next, const std::string& switch_key) {
+    const bool switch_only = !switch_key.empty();
+    const bool enabled = switch_key == "faceit_mode" ? next.faceit_mode : next.listed_only;
     std::ifstream in(next.config_file);
     if (!in) return false;
     std::ostringstream data;
@@ -147,13 +160,13 @@ bool ConfigManager::Save(const RuntimeConfig& next, bool scope_only) {
             auto key = to_lower_str(trim_str(line.substr(0, eq)));
             if (key.compare(0, 3, "\xEF\xBB\xBF") == 0) key.erase(0, 3);
             std::string value;
-            if (scope_only && key == "listed_only") {
-                value = next.listed_only ? "true" : "false";
+            if (switch_only && key == switch_key) {
+                value = enabled ? "true" : "false";
                 scope = true;
-            } else if (!scope_only && key == "strategy") {
+            } else if (!switch_only && key == "strategy") {
                 value = next.strategy;
                 strategy = true;
-            } else if (!scope_only && key == "fooling") {
+            } else if (!switch_only && key == "fooling") {
                 value = next.fooling;
                 fooling = true;
             }
@@ -167,8 +180,8 @@ bool ConfigManager::Save(const RuntimeConfig& next, bool scope_only) {
     }
     if (in.bad()) return false;
     in.close();
-    if (scope_only) {
-        if (!scope) data << "listed_only = " << (next.listed_only ? "true" : "false") << '\n';
+    if (switch_only) {
+        if (!scope) data << switch_key << " = " << (enabled ? "true" : "false") << '\n';
     } else {
         if (!strategy) data << "strategy = " << next.strategy << '\n';
         if (!fooling) data << "fooling = " << next.fooling << '\n';
@@ -203,12 +216,12 @@ std::string ConfigManager::BuildFilter() const {
     ss << ") and tcp.PayloadLength > 0)";
 
     // 2. UDP 443 (QUIC drop)
-    if (!config_.listed_only && config_.drop_quic) {
+    if (config_.ProcessUdp() && config_.drop_quic) {
         ss << " or (udp and udp.DstPort == 443)";
     }
 
     // 3. UDP 19294-19344 и 50000-65535 (Discord Voice / STUN)
-    if (!config_.listed_only && config_.discord_voice_fake) {
+    if (config_.ProcessUdp() && config_.discord_voice_fake) {
         ss << " or (udp and ((udp.DstPort >= 19294 and udp.DstPort <= 19344) or (udp.DstPort >= 50000 and udp.DstPort <= 65535)) and udp.PayloadLength > 0)";
     }
 

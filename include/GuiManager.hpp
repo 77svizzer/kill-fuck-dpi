@@ -15,6 +15,7 @@ public:
     }
 
     int Run(HINSTANCE hInstance, int nCmdShow);
+    void StyleMatchWindow(HWND dialog);
 
 private:
     GuiManager() = default;
@@ -33,7 +34,9 @@ private:
         ULONGLONG down{}, up{}, switched{};
         bool hover{};
     };
-    std::array<Motion, 12> motions_{};
+    std::array<Motion, 15> motions_{};
+    std::array<Motion, 5> matchMotions_{};
+    bool sound_{true};
     bool loginStart_{}, autoEnable_{true};
     bool dark_{false};
     double themeMix_{}, themeFrom_{};

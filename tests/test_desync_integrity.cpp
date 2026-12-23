@@ -388,8 +388,18 @@ int main() {
     assert(scoped.Process(ipv4_pkt.data(), ipv4_pkt.size(), addr, parsed, output));
     assert(output.size() == 2 && !output.front().is_fake);
     assert(cfgMgr.SetListedOnly(false) && cfgMgr.BuildFilter().find("udp") != std::string::npos);
+    auto normal = cfgMgr.BuildFilter();
+    assert(!cfgMgr.Get().faceit_mode && cfgMgr.SetFaceitMode(true));
+    assert(cfgMgr.Load(ini) && cfgMgr.Get().faceit_mode);
+    auto directFilter = cfgMgr.BuildFilter();
+    assert(directFilter.find("udp") == std::string::npos && directFilter.find("tcp.DstPort") != std::string::npos);
+    assert(WinDivertHelperCompileFilter(directFilter.c_str(), WINDIVERT_LAYER_NETWORK, nullptr, 0, nullptr, nullptr));
+    assert(cfgMgr.SetListedOnly(true) && cfgMgr.SetFaceitMode(false));
+    assert(cfgMgr.Load(ini) && cfgMgr.Get().listed_only && !cfgMgr.Get().faceit_mode);
+    assert(cfgMgr.BuildFilter() == directFilter);
+    assert(cfgMgr.SetListedOnly(false) && cfgMgr.BuildFilter() == normal);
     for (auto bad : {"strategy = unknown", "target_ports = 443x", "fake_ttl = -1",
-                     "fake_repeats = 21", "listed_only = typo", "split_position = 0"}) {
+                     "fake_repeats = 21", "listed_only = typo", "faceit_mode = invalid", "split_position = 0"}) {
         std::ofstream(ini) << bad << "\n";
         assert(!cfgMgr.Load(ini) && cfgMgr.Get().strategy == "split2");
     }

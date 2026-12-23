@@ -1,5 +1,7 @@
 #include "GuiManager.hpp"
 #include "ConfigManager.hpp"
+#include "MatchRoute.hpp"
+#include "windivert.h"
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -32,7 +34,7 @@ static int Capture(HWND window, const char* path = "../panel.bmp") {
     auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
     assert(bitmap);
     auto old = SelectObject(dc, bitmap);
-    SendMessageW(window, WM_PRINT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT | PRF_CHILDREN);
+    SendMessageW(window, WM_PRINT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND);
     GdiFlush();
     BITMAPFILEHEADER file{};
     file.bfType = 0x4D42;
@@ -51,6 +53,27 @@ static int Capture(HWND window, const char* path = "../panel.bmp") {
     DeleteObject(bitmap);
     DeleteDC(dc);
     return blueWidth;
+}
+
+static BOOL CALLBACK CheckMatchDialog(HWND dialog, LPARAM) {
+    if (!GetDlgItem(dialog, 111)) return TRUE;
+    auto enabled = [=](int id) { return IsWindowEnabled(GetDlgItem(dialog, id)); };
+    auto click = [=](int id) { SendMessageW(GetDlgItem(dialog,id), BM_CLICK, 0, 0); };
+    assert(!enabled(115) && !enabled(116));
+    SetDlgItemTextW(dialog, 111, L"127.0.0.1:27015");
+    click(112);
+    assert(!enabled(115));
+    SetDlgItemTextW(dialog, 111, L"1.1.1.1");
+    click(112); // only a local OS routing-table lookup
+    Capture(dialog, "../server.bmp");
+    click(117); // no port, so no driver
+    wchar_t result[256]{};
+    GetDlgItemTextW(dialog, 118, result, 256);
+    assert(wcsstr(result, L"с портом"));
+    SetDlgItemTextW(dialog,111,L"");
+    assert(!enabled(115));
+    PostMessageW(dialog, WM_CLOSE, 0, 0);
+    return FALSE;
 }
 
 static BOOL CALLBACK Exercise(HWND window, LPARAM) {
@@ -77,6 +100,14 @@ static BOOL CALLBACK Exercise(HWND window, LPARAM) {
     }
     assert(running && starts == 1);
     const int normal = Capture(window);
+    click(1009);
+    assert(GetPrivateProfileIntW(L"Panel", L"Sound", 1, L".\\appearance.ini") == 0);
+    SetTimer(nullptr, 0, 100, [](HWND, UINT, UINT_PTR id, DWORD) {
+        KillTimer(nullptr, id);
+        EnumThreadWindows(GetCurrentThreadId(), CheckMatchDialog, 0);
+    });
+    click(1015);
+    assert(!kfdpi::HasMatchRoute());
     click(1008);
     assert(GetPrivateProfileIntW(L"Panel", L"AutoEnable", 1, L".\\appearance.ini") == 0);
     click(1007);
@@ -102,7 +133,9 @@ static BOOL CALLBACK Exercise(HWND window, LPARAM) {
     assert(GetPrivateProfileIntW(L"Panel", L"Dark", 1, L".\\appearance.ini") == 0);
     {
         auto toggle = GetDlgItem(window, 1001);
+        SendMessageW(window, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS), 0);
         SendMessageW(toggle, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 20));
+        assert(SendMessageW(window, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
         Sleep(110);
         const int held = Capture(window, "../held.bmp");
         assert(held > 0 && held < normal);
@@ -127,6 +160,10 @@ static BOOL CALLBACK Exercise(HWND window, LPARAM) {
     assert(!running);
     click(1002);
     assert(!running && starts == 4);
+    click(1014);
+    assert(!running && starts == 4 && kfdpi::ConfigManager::Instance().Get().faceit_mode);
+    click(1014);
+    assert(!kfdpi::ConfigManager::Instance().Get().faceit_mode);
     click(1001);
     error = ERROR_ACCESS_DENIED;
     running = false;
@@ -139,6 +176,35 @@ static BOOL CALLBACK Exercise(HWND window, LPARAM) {
 }
 
 int main(int argc, char**) {
+    for (int id : {104,105}) {
+        const auto wave = FindResourceW(nullptr, MAKEINTRESOURCEW(id), L"WAVE");
+        assert(wave && SizeofResource(nullptr,wave) > 44);
+    }
+    for (auto bad : {L"127.0.0.1:27015", L"10.0.0.1:123", L"1.1.1.1:0", L"1.1.1.1:65536",
+                     L"1.1.1.1", L"1.1.1.1:15; password x", L"224.0.0.1:99", L"badhost:23"})
+        assert(kfdpi::MatchFilter(bad).empty());
+    auto filter = kfdpi::MatchFilter(L" connect 1.1.1.1:27015 ");
+    assert(filter.find("ip.DstAddr == 1.1.1.1") != std::string::npos);
+    assert(filter.find("udp.SrcPort == 27015") != std::string::npos);
+    assert(WinDivertHelperCompileFilter(filter.c_str(), WINDIVERT_LAYER_NETWORK, nullptr, 0, nullptr, nullptr));
+    // A synthetic IPv4 UDP pair. No sockets or live packets are used here.
+    unsigned char udp[] = {0x45,0,0,29, 0,0,0,0, 64,17,0,0, 10,0,0,1, 1,1,1,1,
+                           0xc3,0x50, 0x69,0x87, 0,9,0,0, 1};
+    WINDIVERT_ADDRESS direction{};
+    direction.Outbound = 1;
+    auto matches = [&]() { return WinDivertHelperEvalFilter(filter.c_str(), udp, sizeof(udp), &direction); };
+    assert(matches());
+    udp[23]++;
+    assert(!matches());
+    udp[23]--;
+    for (int j = 0; j < 4; ++j) std::swap(udp[12+j],udp[16+j]);
+    std::swap(udp[20],udp[22]);
+    std::swap(udp[21],udp[23]);
+    assert(!matches());
+    direction.Outbound = 0;
+    assert(matches());
+    udp[15]++;
+    assert(!matches());
     manual = argc > 1;
     // Redirect only this process's HKCU so clicks never change real startup entries.
     const auto testKey = L"Software\\KfdpiGuiTest-" + std::to_wstring(GetCurrentProcessId());

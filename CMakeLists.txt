@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(kill_fuck_dpi VERSION 2.0 LANGUAGES CXX)
+project(kill_fuck_dpi VERSION 2.0.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -30,6 +30,7 @@ if (WIN32)
         assets/app.rc
         ${CORE_SOURCES}
         src/GuiManager.cpp
+        src/MatchRoute.cpp
     )
     target_compile_definitions(dpi_bypass PRIVATE UNICODE _UNICODE)
     include(CTest)
@@ -37,9 +38,12 @@ if (WIN32)
         add_executable(packet_tests tests/test_desync_integrity.cpp
             src/ConfigManager.cpp src/HostlistManager.cpp src/ProtocolParser.cpp src/DesyncEngine.cpp)
         target_link_libraries(packet_tests PRIVATE WinDivert ws2_32)
-        add_executable(gui_tests tests/test_gui.cpp src/GuiManager.cpp src/ConfigManager.cpp assets/app.rc)
+        add_executable(gui_tests tests/test_gui.cpp src/GuiManager.cpp src/ConfigManager.cpp src/MatchRoute.cpp assets/app.rc)
         target_compile_definitions(gui_tests PRIVATE UNICODE _UNICODE)
-        target_link_libraries(gui_tests PRIVATE comctl32 dwmapi shell32 user32 gdi32)
+        target_link_libraries(gui_tests PRIVATE comctl32 dwmapi shell32 user32 gdi32 winmm iphlpapi ws2_32 WinDivert)
+        add_custom_command(TARGET gui_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/WinDivert.dll"
+                "$<TARGET_FILE_DIR:gui_tests>")
         add_test(NAME gui COMMAND gui_tests)
         add_test(NAME gui_manual_start COMMAND gui_tests --manual)
         add_custom_command(TARGET packet_tests POST_BUILD
@@ -50,6 +54,8 @@ if (WIN32)
     endif()
     target_link_libraries(dpi_bypass PRIVATE
         WinDivert
+        iphlpapi
+        winmm
         ws2_32
         advapi32
         shell32
